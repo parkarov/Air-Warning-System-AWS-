@@ -45,8 +45,42 @@ function toList(json: unknown): unknown[] {
   return [];
 }
 
-const isReading = (r: unknown): r is Reading =>
-  !!r && typeof r === "object" && typeof (r as Reading).device_id === "string" && typeof (r as Reading).ts === "number";
+// OWASP A08 (Data Integrity) / A05 (Injection): the API's response is untrusted input. Only
+// readings with every field the right type (and finite numbers) are used; anything else is dropped.
+const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+const isReading = (v: unknown): v is Reading => {
+  if (!v || typeof v !== "object") return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.device_id === "string" &&
+    r.device_id.length <= 64 &&
+    isNum(r.ts) &&
+    (r.seq === undefined || isNum(r.seq)) &&
+    isNum(r.pm25) &&
+    isNum(r.temp_c) &&
+    isNum(r.humidity) &&
+    isNum(r.noise) &&
+    isNum(r.light) &&
+    isNum(r.gas_idx) &&
+    typeof r.gas_warm === "boolean" &&
+    isNum(r.comfort) &&
+    (r.label === undefined || typeof r.label === "string") &&
+    (r.simulated === undefined || typeof r.simulated === "boolean")
+  );
+};
+
+const FETCH_TIMEOUT_MS = 5000;
+
+/** The API URL, only if it's https. OWASP A04 (Cryptographic Failures): never send the key in cleartext. */
+function apiUrl(): string | null {
+  const raw = process.env.SENSOR_API_URL?.trim() || DEFAULT_API_URL;
+  try {
+    if (new URL(raw).protocol === "https:") return raw;
+  } catch {}
+  console.error("[sensors] SENSOR_API_URL must be a valid https:// URL; live data disabled.");
+  return null;
+}
 
 /** Latest reading per device. Empty if the key is missing or the API fails (the page then shows mock data). */
 async function getLatestReadings(): Promise<Reading[]> {
@@ -55,18 +89,30 @@ async function getLatestReadings(): Promise<Reading[]> {
 
   const apiKey = process.env.SENSOR_API_KEY?.trim();
   if (!apiKey) {
-    console.warn("sensor error");
+    console.warn("[sensors] SENSOR_API_KEY is not set; showing mock data.");
     return [];
   }
+  const url = apiUrl();
+  if (!url) return [];
 
   try {
-    const res = await fetch(process.env.SENSOR_API_URL || DEFAULT_API_URL, {
+    const res = await fetch(url, {
       headers: { "x-api-key": apiKey },
+      // A10 (Exceptional Conditions): a hung API must not hang the page.
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      // A01/A04: fetch keeps custom headers on a cross-origin redirect, so a redirect could hand the key to another host.
+      redirect: "error",
     });
-    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    // A09 (Logging): log the status and a short slice of the body, never the key or the whole response.
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
 
     const latest = new Map<string, Reading>();
-    for (const r of toList(await res.json()).filter(isReading)) {
+    const list = toList(await res.json());
+    const valid = list.filter(isReading);
+    if (valid.length < list.length) {
+      console.warn(`[sensors] Dropped ${list.length - valid.length} malformed reading(s).`);
+    }
+    for (const r of valid) {
       const prev = latest.get(r.device_id);
       if (!prev || r.ts > prev.ts || (r.ts === prev.ts && (r.seq ?? 0) > (prev.seq ?? 0))) {
         latest.set(r.device_id, r);
@@ -74,7 +120,7 @@ async function getLatestReadings(): Promise<Reading[]> {
     }
     return [...latest.values()];
   } catch (err) {
-    console.error("[sensors] Failed to fetch readings:", err);
+    console.error("[sensors] Failed to fetch readings:", err instanceof Error ? err.message : err);
     return [];
   }
 }
@@ -117,7 +163,7 @@ export async function getLocations(): Promise<Location[]> {
       if (!r) return z;
       return {
         ...z,
-        score: Math.round(r.comfort),
+        score: Math.min(100, Math.max(0, Math.round(r.comfort))), // keep the score in 0–100 whatever the API sends
         forecast: LIVE_FORECAST,
         sensors: liveZoneSensors(r),
         updatedAt: r.ts,
