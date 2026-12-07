@@ -11,6 +11,7 @@
 #include "secret.h"
 
 #include "aws_protocol.h"
+#include "comfort_model.h"
 
 
 #define PIN_PM_VO        5
@@ -49,7 +50,7 @@ struct RxItem  { uint8_t mac[6]; uint8_t len; bool simulated; uint8_t data[32]; 
 struct Record  { char topic[40]; char json[320]; };
 struct AirReading { float pm25; float gasIdx; bool gasWarm; };
 struct NodeState { bool used; uint8_t id; SensorPacket pkt; uint32_t lastRxMs; float score; uint32_t lastPubMs; bool everPub; };
-struct Features { float tempC, humidity, noiseNorm, lightNorm, pm25, gasIdx; };
+struct Features { float tempC, humidity, noise, light, pm25, gasIdx; };
 
 static_assert(sizeof(SensorPacket) <= 32, "SensorPacket must fit RxItem.data");
 
@@ -103,33 +104,22 @@ static int64_t timestampMs(bool &synced) {
   return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
-static float clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
-
-static float trapezoid(float x, float loBad, float loOk, float hiOk, float hiBad) {
-  if (x <= loBad || x >= hiBad) return 0;
-  if (x < loOk) return (x - loBad) / (loOk - loBad);
-  if (x > hiOk) return (hiBad - x) / (hiBad - hiOk);
-  return 1;
-}
-static float falling(float x, float ok, float bad) { return clamp01((bad - x) / (bad - ok)); }
-
-static float predictComfort(const Features &f) {
-  float sTemp  = trapezoid(f.tempC, 18, 23, 26, 32);
-  float sHum   = trapezoid(f.humidity, 20, 40, 60, 85);
-  float sNoise = falling(f.noiseNorm, 0.15f, 0.70f);
-  float sLight = trapezoid(f.lightNorm, 0.05f, 0.25f, 0.80f, 1.0f);
-  float sPm    = falling(f.pm25, 15, 75);
-  float sGas   = falling(f.gasIdx, 20, 80);
-
-  float weighted = 0.25f * sTemp + 0.10f * sHum + 0.20f * sNoise +
-                   0.10f * sLight + 0.20f * sPm + 0.15f * sGas;
-  float worst = sTemp;
-  float all[] = {sHum, sNoise, sLight, sPm, sGas};
-  for (float v : all) if (v < worst) worst = v;
-  return 100.0f * (0.7f * weighted + 0.3f * worst);
+// คืน comfort_index: 2=GOOD, 1=FAIR, 0=POOR, -1=gas ยังไม่ warm
+static int predictComfort(const Features &f, bool gasWarm, float &score) {
+  if (!gasWarm) { score = -1.0f; return -1; }
+  float x[CM_N_FEATURES] = {f.gasIdx, f.humidity, f.light, f.noise, f.pm25, f.tempC};
+  float p[3];
+  comfortModelProba(x, p);
+  int best = 0;
+  if (p[1] > p[best]) best = 1;
+  if (p[2] > p[best]) best = 2;
+  score = 100.0f * (0.5f * p[1] + p[2]);   // 0-100 ไว้ให้เข็ม gauge
+  return best;
 }
 
-static const char *comfortLabel(float s) { return s >= 75 ? "GOOD" : (s >= 50 ? "FAIR" : "POOR"); }
+static const char *comfortLabel(int idx) {
+  return idx == 2 ? "GOOD" : (idx == 1 ? "FAIR" : (idx == 0 ? "POOR" : "False"));
+}
 
 static float readPm25() {
   const int N = 20;
@@ -235,11 +225,12 @@ static void handlePacket(const SensorPacket &p) {
   Features f;
   f.tempC     = p.tempC;
   f.humidity  = p.humidity;
-  f.noiseNorm = clamp01(p.noise / NOISE_FULL_SCALE);
-  f.lightNorm = clamp01(p.light / 4095.0f);
+  f.noise     = p.noise;
+  f.light     = p.light;
   f.pm25      = gAir.pm25;
   f.gasIdx    = gAir.gasIdx;
-  float score = predictComfort(f);
+  float score;
+  int idx = predictComfort(f, gAir.gasWarm, score);
 
   n->pkt = p;
   n->lastRxMs = millis();
@@ -258,11 +249,11 @@ static void handlePacket(const SensorPacket &p) {
            "{\"device_id\":\"node-%u\",\"ts\":%lld,\"ts_synced\":%s,\"seq\":%u,\"uptime_ms\":%lu,"
            "\"temp_c\":%.1f,\"humidity\":%.1f,\"light\":%u,\"noise\":%u,"
            "\"pm25\":%.1f,\"gas_idx\":%.1f,\"gas_warm\":%s,"
-           "\"comfort\":%.1f,\"label\":\"%s\",\"gw_ms\":%lu,\"simulated\":%s}",
+           "\"comfort\":%.1f,\"comfort_index\":%d,\"label\":\"%s\",\"gw_ms\":%lu,\"simulated\":%s}",
            p.nodeId, (long long)ts, synced ? "true" : "false", p.seq, (unsigned long)p.uptimeMs,
            p.tempC, p.humidity, p.light, p.noise,
            gAir.pm25, gAir.gasIdx, gAir.gasWarm ? "true" : "false",
-           score, comfortLabel(score), (unsigned long)millis(),
+           score, idx, comfortLabel(idx), (unsigned long)millis(),
            p.nodeId >= SIM_NODE_ID_MIN ? "true" : "false");
   if (len < 0 || len >= (int)sizeof(r.json)) {
     logf("ai record too long, dropped node=%u seq=%u", p.nodeId, p.seq);
@@ -281,6 +272,10 @@ static void updateGauge() {
   NodeState *n = findNode(GAUGE_NODE_ID, false);
   if (!n || millis() - n->lastRxMs > NODE_STALE_MS) {
     if (logDiv++ % 10 == 0) logf("gauge node missing/stale, holding position");
+    return;
+  }
+  if (n->score < 0) {
+    if (logDiv++ % 10 == 0) logf("gauge gas not warm, holding position");
     return;
   }
   if (!init) { gaugeScore = n->score; init = true; }
