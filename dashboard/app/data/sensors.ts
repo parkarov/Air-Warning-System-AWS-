@@ -1,7 +1,7 @@
 import "server-only";
 import { cacheLife } from "next/cache";
 import { connection } from "next/server";
-import type { Forecast, Location, MapPin, Sensor, SensorHistory, Zone } from "./rankings";
+import { zoneForecast, type Forecast, type HistoryPoint, type Location, type MapPin, type Sensor, type Zone } from "./rankings";
 
 // ---- Live feed ----
 // Server-only: the API key never reaches the browser.
@@ -23,8 +23,13 @@ export type Reading = {
   gas_idx: number;
   gas_warm: boolean;
   comfort: number; // 0–100, used as the zone score
-  label?: string; // e.g. "POOR"
+  comfort_index?: number; // 0 POOR … 2 GOOD (not sent by every device)
+  label?: string; // e.g. "POOR", "FAIR", "GOOD"
   simulated?: boolean;
+  ts_synced?: boolean; // device clock synced, so `ts` is real time
+  ota_updated?: boolean;
+  uptime_ms?: number; // device uptime
+  gw_ms?: number; // gateway uptime when it forwarded the reading
 };
 
 /** Which zone each device sits in. Add a line per new device. */
@@ -34,14 +39,19 @@ const DEVICES: Record<string, { location: string; zone: string }> = {
   "node-3": { location: "central-library", zone: "Zone C" },
 };
 
-/** The API may return one reading, an array, or an array wrapped in an object. */
+/**
+ * The API returns readings grouped by device: { "node-1": [...], "node-2": [...] }.
+ * Also accepts a flat array, an array wrapped in { items | readings | data | Items }, or a single reading.
+ */
 function toList(json: unknown): unknown[] {
   if (Array.isArray(json)) return json;
   if (json && typeof json === "object") {
+    const obj = json as Record<string, unknown>;
     for (const key of ["items", "readings", "data", "Items"]) {
-      const v = (json as Record<string, unknown>)[key];
-      if (Array.isArray(v)) return v;
+      if (Array.isArray(obj[key])) return obj[key];
     }
+    const values = Object.values(obj);
+    if (values.length > 0 && values.every(Array.isArray)) return values.flat();
     return [json];
   }
   return [];
@@ -50,6 +60,8 @@ function toList(json: unknown): unknown[] {
 // OWASP A08 (Data Integrity) / A05 (Injection): the API's response is untrusted input. Only
 // readings with every field the right type (and finite numbers) are used; anything else is dropped.
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const optNum = (v: unknown) => v === undefined || isNum(v);
+const optBool = (v: unknown) => v === undefined || typeof v === "boolean";
 
 const isReading = (v: unknown): v is Reading => {
   if (!v || typeof v !== "object") return false;
@@ -58,7 +70,7 @@ const isReading = (v: unknown): v is Reading => {
     typeof r.device_id === "string" &&
     r.device_id.length <= 64 &&
     isNum(r.ts) &&
-    (r.seq === undefined || isNum(r.seq)) &&
+    optNum(r.seq) &&
     isNum(r.pm25) &&
     isNum(r.temp_c) &&
     isNum(r.humidity) &&
@@ -67,10 +79,17 @@ const isReading = (v: unknown): v is Reading => {
     isNum(r.gas_idx) &&
     typeof r.gas_warm === "boolean" &&
     isNum(r.comfort) &&
+    optNum(r.comfort_index) &&
     (r.label === undefined || typeof r.label === "string") &&
-    (r.simulated === undefined || typeof r.simulated === "boolean")
+    optBool(r.simulated) &&
+    optBool(r.ts_synced) &&
+    optBool(r.ota_updated) &&
+    optNum(r.uptime_ms) &&
+    optNum(r.gw_ms)
   );
 };
+
+const byTime = (a: Reading, b: Reading) => a.ts - b.ts || (a.seq ?? 0) - (b.seq ?? 0);
 
 const FETCH_TIMEOUT_MS = 5000;
 
@@ -85,8 +104,8 @@ function apiUrl(): string | null {
 }
 
 /**
- * Every valid reading the API returned, oldest first, one per (device, ts, seq). The last reading of a
- * device is its latest. Empty if the key is missing or the API fails (the page then shows mock data).
+ * Every valid reading the API returned, oldest first, one per (device, ts, seq). Empty if the key is
+ * missing or the API fails (the page then shows no data, or mock data if USE_MOCK_DATA=true).
  */
 async function getReadings(): Promise<Reading[]> {
   "use cache";
@@ -94,7 +113,7 @@ async function getReadings(): Promise<Reading[]> {
 
   const apiKey = process.env.SENSOR_API_KEY?.trim();
   if (!apiKey) {
-    console.warn("[sensors] SENSOR_API_KEY is not set; showing mock data.");
+    console.warn("[sensors] SENSOR_API_KEY is not set; no live data.");
     return [];
   }
   const url = apiUrl();
@@ -118,11 +137,22 @@ async function getReadings(): Promise<Reading[]> {
     }
     const unique = new Map<string, Reading>();
     for (const r of valid) unique.set(`${r.device_id}|${r.ts}|${r.seq ?? ""}`, r);
-    return [...unique.values()].sort((a, b) => a.ts - b.ts || (a.seq ?? 0) - (b.seq ?? 0));
+    return [...unique.values()].sort(byTime);
   } catch (err) {
     console.error("[sensors] Failed to fetch readings:", err instanceof Error ? err.message : err);
     return [];
   }
+}
+
+/** Each device's readings, oldest first (so the last one is its latest). */
+function groupByDevice(readings: Reading[]): Map<string, Reading[]> {
+  const byDevice = new Map<string, Reading[]>();
+  for (const r of readings) {
+    const list = byDevice.get(r.device_id);
+    if (list) list.push(r);
+    else byDevice.set(r.device_id, [r]);
+  }
+  return byDevice;
 }
 
 // No history yet, so live values can't show a trend.
@@ -130,176 +160,85 @@ const LIVE_FORECAST: Forecast = "steady";
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
-/**
- * A live series from readings (oldest first). Readings within the same minute are merged with
- * `combine`, so several devices feeding one location sensor still draw a single line.
- */
-function liveHistory(readings: Reading[], pick: (r: Reading) => number, combine: (vs: number[]) => number): SensorHistory {
-  const buckets = new Map<number, { ts: number; values: number[] }>();
-  for (const r of readings) {
-    const key = Math.floor(r.ts / 60_000);
-    const b = buckets.get(key) ?? { ts: r.ts, values: [] };
-    b.ts = Math.max(b.ts, r.ts);
-    b.values.push(pick(r));
-    buckets.set(key, b);
-  }
-  const points = [...buckets.values()]
-    .sort((a, b) => a.ts - b.ts)
-    .map((b) => ({ ts: b.ts, value: round1(combine(b.values)) }));
-  return { points, simulated: false };
-}
-
-const last = (vs: number[]) => vs[vs.length - 1];
-const mean = (vs: number[]) => vs.reduce((s, v) => s + v, 0) / vs.length;
-
 // Noise and light are left unitless: the device sends raw values (light tops out at 4095, a 12-bit ADC).
-/** Zone sensors from one device's readings (oldest first; the last is the current value). */
-function liveZoneSensors(readings: Reading[]): Sensor[] {
-  const r = readings[readings.length - 1];
-  const series = (pick: (r: Reading) => number) => liveHistory(readings, pick, last);
+const liveZoneSensors = (r: Reading): Sensor[] => [
+  { name: "Temperature", value: round1(r.temp_c), unit: "°C", forecast: LIVE_FORECAST },
+  { name: "Humidity", value: round1(r.humidity), unit: "% RH", forecast: LIVE_FORECAST },
+  { name: "Noise", value: r.noise, forecast: LIVE_FORECAST },
+  { name: "Light", value: r.light, forecast: LIVE_FORECAST },
+];
+
+/** A device's readings as chart points, with values under the same names as its sensor cards. */
+const toHistory = (readings: Reading[]): HistoryPoint[] =>
+  readings.map((r) => ({
+    ts: r.ts,
+    values: {
+      "PM2.5": r.pm25,
+      "Hazardous Gas": r.gas_idx,
+      Temperature: r.temp_c,
+      Humidity: r.humidity,
+      Noise: r.noise,
+      Light: r.light,
+      Comfort: r.comfort,
+    },
+  }));
+
+/** Building-wide sensors from all of the location's live devices (PM2.5 averaged, worst gas index). */
+function liveLocationSensors(readings: Reading[]): Sensor[] {
+  const pm25 = round1(readings.reduce((sum, r) => sum + r.pm25, 0) / readings.length);
+  const warm = readings.filter((r) => r.gas_warm);
+  const gas = warm.length ? Math.max(...warm.map((r) => r.gas_idx)) : "Warming up";
   return [
-    { name: "Temperature", value: round1(r.temp_c), unit: "°C", forecast: LIVE_FORECAST, history: series((r) => r.temp_c) },
-    { name: "Humidity", value: round1(r.humidity), unit: "% RH", forecast: LIVE_FORECAST, history: series((r) => r.humidity) },
-    { name: "Noise", value: r.noise, forecast: LIVE_FORECAST, history: series((r) => r.noise) },
-    { name: "Light", value: r.light, forecast: LIVE_FORECAST, history: series((r) => r.light) },
+    { name: "PM2.5", value: pm25, unit: "µg/m³", forecast: LIVE_FORECAST },
+    { name: "Hazardous Gas", value: gas, forecast: LIVE_FORECAST },
   ];
 }
 
 /**
- * Building-wide sensors from all of the location's live devices (PM2.5 averaged, worst gas index).
- * `latest` holds each device's latest reading; `all` every reading, for the history.
+ * Set USE_MOCK_DATA=true in .env to fill zones without a device with the mock values below.
+ * Off by default: only zones with a live reading are shown, and locations with none are hidden.
  */
-function liveLocationSensors(latest: Reading[], all: Reading[]): Sensor[] {
-  const pm25 = round1(mean(latest.map((r) => r.pm25)));
-  const warm = latest.filter((r) => r.gas_warm);
-  const gas = warm.length ? Math.max(...warm.map((r) => r.gas_idx)) : "Warming up";
-  const warmAll = all.filter((r) => r.gas_warm);
-  return [
-    { name: "PM2.5", value: pm25, unit: "µg/m³", forecast: LIVE_FORECAST, history: liveHistory(all, (r) => r.pm25, mean) },
-    {
-      name: "Hazardous Gas",
-      value: gas,
-      forecast: LIVE_FORECAST,
-      history: warmAll.length ? liveHistory(warmAll, (r) => r.gas_idx, (vs) => Math.max(...vs)) : undefined,
-    },
-  ];
-}
+const USE_MOCK_DATA = process.env.USE_MOCK_DATA?.trim().toLowerCase() === "true";
 
-/** Mock locations with each mapped device's readings laid over its zone. */
+/** Every zone's forecast is its Good / Fair / Poor rating from the score (mock zones included). */
+const withZoneForecast = (loc: Location): Location => ({
+  ...loc,
+  zones: loc.zones.map((z) => ({ ...z, forecast: zoneForecast(z.score) })),
+});
+
+/** Each location's zones with the mapped device's latest reading laid over them. */
 export async function getLocations(): Promise<Location[]> {
   await connection(); // live data: never bake a reading into the prerendered shell
-  const readings = await getReadings();
-  const now = Date.now();
+  return (await liveLocations()).map(withZoneForecast);
+}
 
-  return mockLocations.map((mock) => {
-    const loc = withSampleHistory(mock, now);
-    const here = readings.filter((r) => DEVICES[r.device_id]?.location === loc.id);
-    if (here.length === 0) return loc;
+async function liveLocations(): Promise<Location[]> {
+  const devices = [...groupByDevice(await getReadings())].filter(([id]) => DEVICES[id]);
 
-    const latest = [...new Map(here.map((r) => [r.device_id, r])).values()]; // readings are oldest first
-    const zones = loc.zones.map((z): Zone => {
-      const device = here.filter((r) => DEVICES[r.device_id].zone === z.zone);
-      if (device.length === 0) return z;
-      const r = device[device.length - 1];
-      return {
-        ...z,
-        score: Math.min(100, Math.max(0, Math.round(r.comfort))), // keep the score in 0–100 whatever the API sends
-        forecast: LIVE_FORECAST,
-        sensors: liveZoneSensors(device),
-        updatedAt: r.ts,
-      };
+  return mockLocations.flatMap((loc): Location[] => {
+    const here = devices.filter(([id]) => DEVICES[id].location === loc.id);
+    if (here.length === 0) return USE_MOCK_DATA ? [loc] : [];
+
+    const zones = loc.zones.flatMap((z): Zone[] => {
+      const history = here.find(([id]) => DEVICES[id].zone === z.zone)?.[1];
+      if (!history) return USE_MOCK_DATA ? [z] : [];
+      const r = history[history.length - 1]; // latest
+      return [
+        {
+          ...z,
+          score: Math.min(100, Math.max(0, Math.round(r.comfort))), // keep the score in 0–100 whatever the API sends
+          sensors: liveZoneSensors(r),
+          updatedAt: r.ts,
+          history: toHistory(history),
+        },
+      ];
     });
-    return { ...loc, sensors: liveLocationSensors(latest, here), zones };
+    const latest = here.map(([, list]) => list[list.length - 1]);
+    return [{ ...loc, sensors: liveLocationSensors(latest), zones }];
   });
 }
 
-// ---- Sample history for sensors with no device yet ----
-// Generated so the chart has something to show; the chart labels it "Sample data".
-
-const SAMPLE_HOURS = 24;
-const SAMPLE_STEP_MS = 30 * 60_000;
-
-/** Small deterministic PRNG (mulberry32) seeded from a string, so a sensor's sample line is stable. */
-function seededRandom(seed: string): () => number {
-  let a = 0;
-  for (const ch of seed) a = (Math.imul(a ^ ch.charCodeAt(0), 2654435761) + 1) | 0;
-  return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/** Hour of day (0–24, fractional) in Bangkok (UTC+7, no DST). */
-const bangkokHour = (ts: number) => (((ts / 3_600_000 + 7) % 24) + 24) % 24;
-
-/** A bump centred on `peak` (hours), wrapping round midnight. */
-const bump = (h: number, peak: number, width: number) => {
-  const d = Math.min(Math.abs(h - peak), 24 - Math.abs(h - peak));
-  return Math.exp(-((d / width) ** 2));
-};
-
-/** Library opening hours (~08:00–20:00) as 0 → 1. */
-const occupancy = (h: number) => 1 / (1 + Math.exp(-(h - 8) * 2)) - 1 / (1 + Math.exp(-(h - 20) * 2));
-
-/**
- * How each sensor moves over a day. `add` shapes shift the value by `amp` units;
- * `scale` shapes multiply it (so night light can drop to a fraction of daytime).
- */
-const DAILY: Record<string, { kind: "add" | "scale"; amp: number; shape: (h: number) => number; jitter: number }> = {
-  Temperature: { kind: "add", amp: 2.5, shape: (h) => Math.cos((2 * Math.PI * (h - 14)) / 24), jitter: 0.15 },
-  Humidity: { kind: "add", amp: 7, shape: (h) => Math.cos((2 * Math.PI * (h - 5)) / 24), jitter: 0.6 },
-  "PM2.5": { kind: "scale", amp: 0.8, shape: (h) => bump(h, 8, 1.8) + bump(h, 18, 2), jitter: 0.06 },
-  Noise: { kind: "scale", amp: 0.35, shape: (h) => occupancy(h) * (0.7 + 0.3 * bump(h, 13, 3)), jitter: 0.04 },
-  Light: { kind: "scale", amp: 5, shape: (h) => occupancy(h) + 0.3 * bump(h, 12, 4), jitter: 0.02 },
-};
-const DEFAULT_DAILY = DAILY.Temperature;
-
-/**
- * 24 h of sample history that ends exactly on the sensor's current value. Each sensor follows its own
- * daily pattern (temperature peaks mid-afternoon, light and noise follow opening hours, PM2.5 rises at
- * rush hour), shifted and scaled a little per zone so no two charts are identical.
- */
-function sampleHistory(sensor: Sensor, seed: string, now: number): SensorHistory | undefined {
-  if (typeof sensor.value !== "number") return undefined;
-  const current = sensor.value;
-  const rand = seededRandom(`${seed}|${sensor.name}`);
-  const steps = (SAMPLE_HOURS * 3_600_000) / SAMPLE_STEP_MS;
-
-  const daily = DAILY[sensor.name] ?? DEFAULT_DAILY;
-  const shift = (rand() - 0.5) * 3; // peak up to ±1.5 h earlier/later per zone
-  const amp = daily.amp * (0.7 + rand() * 0.6); // ±30% stronger/weaker per zone
-  const shape = (ts: number) => daily.shape((bangkokHour(ts) - shift + 24) % 24);
-
-  // Smooth noise: a random walk pulled back to zero, so lines wander instead of zigzagging.
-  const noise: number[] = [0];
-  for (let i = 1; i <= steps; i++) noise.push(noise[i - 1] * 0.7 + (rand() - 0.5) * daily.jitter);
-  noise.reverse(); // the last (current) point carries no noise
-
-  const nowShape = shape(now);
-  const max = sensor.unit?.startsWith("%") ? 100 : Infinity;
-  const points = noise.map((n, i) => {
-    const ts = now - (steps - i) * SAMPLE_STEP_MS;
-    const value =
-      daily.kind === "add"
-        ? current + amp * (shape(ts) - nowShape) + n * Math.max(amp, 1)
-        : current * ((1 + amp * shape(ts)) / (1 + amp * nowShape)) * (1 + n);
-    return { ts, value: round1(Math.min(max, Math.max(0, value))) };
-  });
-  return { points, simulated: true };
-}
-
-function withSampleHistory(loc: Location, now: number): Location {
-  const add = (seed: string) => (s: Sensor) => ({ ...s, history: sampleHistory(s, seed, now) });
-  return {
-    ...loc,
-    sensors: loc.sensors.map(add(loc.id)),
-    zones: loc.zones.map((z) => ({ ...z, sensors: z.sensors.map(add(`${loc.id}|${z.zone}`)) })),
-  };
-}
-
-// ---- Mock data — zones without a device keep these values. ----
+// ---- Location/zone layout. The readings are mock values, shown only when USE_MOCK_DATA=true. ----
 
 const locationSensors = (pm25: number, gas: string, f: [Forecast, Forecast]): Sensor[] => [
   { name: "PM2.5", value: pm25, unit: "µg/m³", forecast: f[0] },

@@ -1,13 +1,13 @@
 import Link from "next/link";
-import type { Forecast, LocationSummary } from "../data/rankings";
+import { forecastLabel, type Forecast, type LocationSummary } from "../data/rankings";
 
 const exploreHref = (location: string, zone?: string) =>
   `/explore?${new URLSearchParams(zone ? { location, zone } : { location })}`;
 
 const counts: { forecast: Forecast; label: string; color: string }[] = [
-  { forecast: "up", label: "Improving", color: "text-[#009951]" },
-  { forecast: "steady", label: "Stable", color: "text-[#BF6A02]" },
-  { forecast: "down", label: "Worsening", color: "text-[#C00F0C]" },
+  { forecast: "up", label: forecastLabel.up, color: "text-[#009951]" },
+  { forecast: "steady", label: forecastLabel.steady, color: "text-[#BF6A02]" },
+  { forecast: "down", label: forecastLabel.down, color: "text-[#C00F0C]" },
 ];
 
 const card =

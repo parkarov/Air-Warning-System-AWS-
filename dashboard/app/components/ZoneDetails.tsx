@@ -1,50 +1,6 @@
-import {
-  forecastLabel,
-  formatReading,
-  type Forecast,
-  type LocationRanking,
-  type RankedZone,
-  type Sensor,
-} from "../data/rankings";
+import { forecastLabel, type LocationRanking, type RankedZone, type Sensor } from "../data/rankings";
 import ForecastIcon from "./ForecastIcon";
 import SensorChart from "./SensorChart";
-
-const forecastColor: Record<Forecast, string> = {
-  up: "text-[#1E6F66]",
-  steady: "text-[#7A6420]",
-  down: "text-[#7A1414]",
-};
-
-function SensorCard({ sensor }: { sensor: Sensor }) {
-  return (
-    <div className="rounded-sm bg-[linear-gradient(180deg,#FFFFFF_0%,#E3E7EB_100%)] px-3 py-2.5 shadow-[0_2px_4px_rgba(0,0,0,0.25)]">
-      <p className="text-sm">{sensor.name}</p>
-      <div className="mt-1.5 grid grid-cols-2 gap-2">
-        <div>
-          <p className="text-[10px] uppercase tracking-wide text-[#6B6B6B]">Current</p>
-          <p className="font-bold">{formatReading(sensor)}</p>
-        </div>
-        <div>
-          <p className="text-[10px] uppercase tracking-wide text-[#1D6E75]">Forecast</p>
-          <p className={`font-bold ${forecastColor[sensor.forecast]}`}>{forecastLabel[sensor.forecast]}</p>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function SensorGroup({ title, sensors }: { title: string; sensors: Sensor[] }) {
-  return (
-    <div>
-      <h3 className="mb-2 text-xs font-bold uppercase tracking-wide text-[#1D6E75]">{title}</h3>
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        {sensors.map((s) => (
-          <SensorCard key={s.name} sensor={s} />
-        ))}
-      </div>
-    </div>
-  );
-}
 
 // Fixed locale + time zone so the server and browser render the same text.
 const timeFormat = new Intl.DateTimeFormat("en-GB", {
@@ -60,6 +16,10 @@ type ZoneDetailsProps = {
 };
 
 export default function ZoneDetails({ location, zone }: ZoneDetailsProps) {
+  // One chart per field: the comfort score, then every location and zone sensor.
+  // Names must match the keys in the zone's history (see toHistory in ../data/sensors).
+  const comfort: Sensor = { name: "Comfort", value: zone.score, forecast: zone.forecast };
+  const charted: Sensor[] = [...location.sensors, ...zone.sensors];
 
   return (
     <div className="flex flex-col gap-4 rounded-sm border border-white/60 bg-[#F1F8FC]/50 p-4 shadow-[0_2px_6px_rgba(0,0,0,0.2)]">
@@ -77,14 +37,23 @@ export default function ZoneDetails({ location, zone }: ZoneDetailsProps) {
             <ForecastIcon forecast={zone.forecast} className="h-4 w-6" />
             {zone.score}
           </p>
+          <p className="text-xs font-bold">{forecastLabel[zone.forecast]}</p>
         </div>
       </div>
 
-      <SensorGroup title="Location sensors" sensors={location.sensors} />
-      <SensorGroup title="Zone sensors" sensors={zone.sensors} />
-
-      {/* Starts on PM2.5; the chips switch between every sensor with history. */}
-      <SensorChart sensors={[...location.sensors, ...zone.sensors]} initial="PM2.5" />
+      {zone.history?.length ? (
+        // Comfort spans the full row; the other sensors sit two per row.
+        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+          <div className="lg:col-span-2">
+            <SensorChart sensor={comfort} history={zone.history} />
+          </div>
+          {charted.map((s) => (
+            <SensorChart key={s.name} sensor={s} history={zone.history} />
+          ))}
+        </div>
+      ) : (
+        <p className="text-sm text-[#6B6B6B]">No live readings for this zone.</p>
+      )}
     </div>
   );
 }

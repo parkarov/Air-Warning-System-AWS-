@@ -1,16 +1,18 @@
 export type Forecast = "up" | "steady" | "down";
 
+/** A zone's forecast is its rating from the score (see zoneForecast): up = Good, steady = Fair, down = Poor. */
 export const forecastLabel: Record<Forecast, string> = {
-  up: "Improving",
-  steady: "Stable",
-  down: "Worsening",
+  up: "Good",
+  steady: "Fair",
+  down: "Poor",
 };
 
-/** One point of a sensor's history. */
-export type Sample = { ts: number; value: number };
-
-/** A sensor's recent values, oldest first. `simulated` marks generated sample data (no device yet). */
-export type SensorHistory = { points: Sample[]; simulated: boolean };
+/** Zone rating from its 0–100 score: above 80 is Good, above 40 is Fair, else Poor. */
+export function zoneForecast(score: number): Forecast {
+  if (score > 80) return "up";
+  if (score > 40) return "steady";
+  return "down";
+}
 
 /** One sensor reading. `value` is a string for non-numeric sensors (e.g. a status). */
 export type Sensor = {
@@ -18,9 +20,10 @@ export type Sensor = {
   value: number | string;
   unit?: string;
   forecast: Forecast;
-  /** Recent values for the explore-page chart. */
-  history?: SensorHistory;
 };
+
+/** One past live reading: its time (epoch ms) and each sensor's value, keyed by sensor name ("PM2.5", "Temperature", …). */
+export type HistoryPoint = { ts: number; values: Record<string, number> };
 
 /** One monitored zone (sensor area) inside a location. */
 export type Zone = {
@@ -32,6 +35,8 @@ export type Zone = {
   sensors: Sensor[];
   /** Set when this zone shows a live device reading: the reading's time (epoch ms). */
   updatedAt?: number;
+  /** Recent live readings, oldest first, for the history chart. Unset for zones with no device. */
+  history?: HistoryPoint[];
 };
 
 /** A location (building): building-wide sensors plus one or more zones. */
