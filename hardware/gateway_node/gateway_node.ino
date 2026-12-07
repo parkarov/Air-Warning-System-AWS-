@@ -12,6 +12,7 @@
 
 #include "aws_protocol.h"
 #include "comfort_model.h"
+#include "sim_nodes.h"
 
 
 #define PIN_PM_VO        5
@@ -33,7 +34,6 @@
 #define AIR_PERIOD_MS    10000UL
 
 #define BUF_CAP          64
-#define SIM_PERIOD_MS    60000
 #define MAX_NODES        8
 
 #define AWS_IOT_PUBLISH_TOPIC "esp32/pub"
@@ -42,9 +42,12 @@
 #define SERIAL_ECHO           1
 
 #define LOG_ENABLED      0
-#define OUTPUT_SIMULATED 0
 #define PUBLISH_MIN_INTERVAL_MS 55000UL
-#define SIM_NODE_ID_MIN  100
+
+// Simulated nodes (sim_nodes.h): node-2 and node-3 run inside this gateway and look like two
+// more sensor_node.ino boards. If a real node shows up with one of their ids, that one stops.
+#define SIM_ENABLED        1   // 0 = real ESP-NOW nodes only
+#define SIM_MARK_SIMULATED 0   // 1 = publish "simulated":true for them; 0 = same as a real node
 
 struct RxItem  { uint8_t mac[6]; uint8_t len; bool simulated; uint8_t data[32]; };
 struct Record  { char topic[40]; char json[320]; };
@@ -199,7 +202,11 @@ static void rxTask(void *) {
       continue;
     }
 
-    if (!it.simulated) sendAck(it.mac, p.nodeId, p.seq);
+    if (!it.simulated) {
+      sendAck(it.mac, p.nodeId, p.seq);
+      if (SIM_ENABLED && simNodesYield(p.nodeId))
+        warnf("real node %u is online, its simulated stand-in has stopped", p.nodeId);
+    }
 
     if (p.seq == lastSeq[p.nodeId]) {
       logf("rx duplicate node=%u seq=%u", p.nodeId, p.seq);
@@ -239,8 +246,6 @@ static void handlePacket(const SensorPacket &p) {
   bool synced;
   int64_t ts = timestampMs(synced);
 
-  if (!OUTPUT_SIMULATED && p.nodeId >= SIM_NODE_ID_MIN) return;
-
   if (n->everPub && millis() - n->lastPubMs < PUBLISH_MIN_INTERVAL_MS) return;
 
   Record r;
@@ -254,7 +259,7 @@ static void handlePacket(const SensorPacket &p) {
            p.tempC, p.humidity, p.light, p.noise,
            gAir.pm25, gAir.gasIdx, gAir.gasWarm ? "true" : "false",
            score, idx, comfortLabel(idx), (unsigned long)millis(),
-           p.nodeId >= SIM_NODE_ID_MIN ? "true" : "false");
+           (SIM_ENABLED && SIM_MARK_SIMULATED && simNodesIsActive(p.nodeId)) ? "true" : "false");
   if (len < 0 || len >= (int)sizeof(r.json)) {
     logf("ai record too long, dropped node=%u seq=%u", p.nodeId, p.seq);
     return;
@@ -378,40 +383,26 @@ static void uploadTask(void *) {
   }
 }
 
-static float jitter(float amp) { return (random(-1000, 1001) / 1000.0f) * amp; }
+#if SIM_ENABLED
+// Packets from the simulated nodes enter rawQ exactly like ESP-NOW packets (no MAC, so no ACK).
+static void simEmit(const SensorPacket &p) {
+  RxItem it = {};
+  it.len = sizeof(p);
+  it.simulated = true;
+  memcpy(it.data, &p, sizeof(p));
+  if (xQueueSend(rawQ, &it, 0) != pdTRUE) logf("sim rawQ full, dropped node=%u seq=%u", p.nodeId, p.seq);
+}
 
 static void simNodeTask(void *) {
-  struct Sim { uint8_t id; float t, h; uint16_t light, noise; uint8_t seq; };
-  Sim sims[2] = {
-    {101, 24.5f, 50.0f, 2000,  60, 0},
-    {102, 31.0f, 78.0f,  900, 700, 0},
-  };
+  simNodesInit(millis());
   for (;;) {
-    for (auto &s : sims) {
-      SensorPacket p;
-      p.version  = AWS_PROTO_VERSION;
-      p.type     = PKT_DATA;
-      p.nodeId   = s.id;
-      p.seq      = s.seq++;
-      p.uptimeMs = millis();
-      p.tempC    = s.t + jitter(0.5f);
-      p.humidity = s.h + jitter(2.0f);
-      p.light    = s.light + (int)jitter(150);
-      p.noise    = s.noise + (int)jitter(30);
-      p.crc      = aws_crc8((const uint8_t *)&p, sizeof(p) - 1);
-
-      RxItem it = {};
-      it.len = sizeof(p);
-      it.simulated = true;
-      memcpy(it.data, &p, sizeof(p));
-      xQueueSend(rawQ, &it, 0);
-      if (random(0, 10) == 0) xQueueSend(rawQ, &it, 0);
-
-      vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-    vTaskDelay(pdMS_TO_TICKS(SIM_PERIOD_MS - 2000));
+    bool synced;
+    int64_t ts = timestampMs(synced);
+    simNodesPoll(millis(), synced ? ts : 0, simEmit);
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
+#endif
 
 void setup() {
   Serial.begin(115200);
@@ -466,7 +457,9 @@ void setup() {
   xTaskCreate(rxTask,      "rx",     4096, nullptr, 5, nullptr);
   xTaskCreate(senseAiTask, "senseAI", 6144, nullptr, 3, nullptr);
   xTaskCreate(uploadTask,  "upload", 12288, nullptr, 1, nullptr);
+#if SIM_ENABLED
   xTaskCreate(simNodeTask, "sim",    4096, nullptr, 2, nullptr);
+#endif
   logf("gw started");
 }
 

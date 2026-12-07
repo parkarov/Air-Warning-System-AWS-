@@ -78,6 +78,22 @@ connectivity. It also describes acknowledgement/retry handling,
 store-and-forward buffering, MQTT over TLS, and OTA firmware updates as
 planned system features.
 
+## Simulated Nodes
+
+The gateway can run two simulated sensor nodes, `node-2` and `node-3`
+(`gateway_node/sim_nodes.h`). Each behaves like another board running
+`sensor_node.ino`: a packet every 5 s, its own `seq` and uptime, the
+odd DHT11 miss, lost ACK (resent `seq`) and dropped packet. Their
+packets go through the same de-dup, AI, publish and buffering code as
+real ESP-NOW packets, and the dashboard and LINE bot map them to
+Central Library Zone B and Zone C.
+
+-   `SIM_ENABLED` in `gateway_node.ino`: `0` turns them off.
+-   `SIM_MARK_SIMULATED`: `1` publishes `"simulated": true` for them.
+-   Levels per node (temperature, humidity, light, noise) are in
+    `SIM_PROFILES`. If a real node joins with one of their ids, that
+    simulated node stops.
+
 ## Testing Sensors
 
 The `test/` directory contains standalone programs used to test sensor

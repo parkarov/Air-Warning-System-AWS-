@@ -30,6 +30,8 @@ export type Reading = {
 /** Which zone each device sits in. Add a line per new device. */
 const DEVICES: Record<string, { location: string; zone: string }> = {
   "node-1": { location: "central-library", zone: "Zone A" },
+  "node-2": { location: "central-library", zone: "Zone B" },
+  "node-3": { location: "central-library", zone: "Zone C" },
 };
 
 /** The API may return one reading, an array, or an array wrapped in an object. */

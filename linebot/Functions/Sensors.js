@@ -11,6 +11,8 @@ const CACHE_MS = 10_000; // ~ the dashboard's cacheLife("seconds")
 /** Which zone each device sits in. Same table as the dashboard's DEVICES. */
 const DEVICES = {
   "node-1": { location: "Central Library", zone: "Zone A", description: "1st floor" },
+  "node-2": { location: "Central Library", zone: "Zone B", description: "2nd floor" },
+  "node-3": { location: "Central Library", zone: "Zone C", description: "4th floor north side" },
 };
 
 /** The API may return one reading, an array, or an array wrapped in an object. */
