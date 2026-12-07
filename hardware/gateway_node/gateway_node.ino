@@ -8,6 +8,10 @@
 #include <time.h>
 #include <WiFiClientSecure.h>
 #include <MQTTClient.h>
+#include <HTTPUpdate.h>
+#include <esp_ota_ops.h>
+#include <esp_flash.h>
+#include <ArduinoJson.h>
 #include "secret.h"
 
 #include "aws_protocol.h"
@@ -49,8 +53,16 @@
 #define SIM_ENABLED        1   // 0 = real ESP-NOW nodes only
 #define SIM_MARK_SIMULATED 0   // 1 = publish "simulated":true for them; 0 = same as a real node
 
+// Change this in every build you send over the air. It must differ from the "version" in the job document.
+#define FW_VERSION       "1.0.0"
+
+// The flag printed in every record as "ota_updated". You set it by hand before building:
+//   0 -> false : the build you flash with the USB cable
+//   1 -> true  : the build you upload to S3 and send over the air
+#define OTA_UPDATED      0
+
 struct RxItem  { uint8_t mac[6]; uint8_t len; bool simulated; uint8_t data[32]; };
-struct Record  { char topic[40]; char json[320]; };
+struct Record  { char topic[40]; char json[352]; };
 struct AirReading { float pm25; float gasIdx; bool gasWarm; };
 struct NodeState { bool used; uint8_t id; SensorPacket pkt; uint32_t lastRxMs; float score; uint32_t lastPubMs; bool everPub; };
 struct Features { float tempC, humidity, noise, light, pm25, gasIdx; };
@@ -63,7 +75,12 @@ static AirReading gAir = {0, 0, false};
 static NodeState gNodes[MAX_NODES];
 static SemaphoreHandle_t gSerialMux;
 static WiFiClientSecure gNet;
-static MQTTClient gMqtt(512);
+static MQTTClient gMqtt(4096);           // big enough for an IoT Jobs message (the signed download link is >1000 bytes)
+static String gJobsPrefix;
+static String gJobPayload;
+static volatile bool gJobPending = false;
+static const bool gOtaUpdated = (OTA_UPDATED != 0);
+static int gOtaPct = -10;                // last OTA progress step printed
 
 static void logf(const char *fmt, ...) {
 #if LOG_ENABLED
@@ -93,10 +110,68 @@ static void warnf(const char *fmt, ...) {
   if (gSerialMux) xSemaphoreGive(gSerialMux);
 }
 
+static void notef(const char *fmt, ...) {
+  char buf[160];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (gSerialMux) xSemaphoreTake(gSerialMux, portMAX_DELAY);
+  Serial.print("# ");
+  Serial.println(buf);
+  if (gSerialMux) xSemaphoreGive(gSerialMux);
+}
+
 static void emitRecord(const char *json) {
   if (gSerialMux) xSemaphoreTake(gSerialMux, portMAX_DELAY);
   Serial.println(json);
   if (gSerialMux) xSemaphoreGive(gSerialMux);
+}
+
+// ---------------- flash read diagnostics ----------------
+// Code runs from flash through the cache. The OTA updater and esp_image_verify read flash through
+// a separate path (the esp_flash API). These helpers show whether that second path returns the right bytes.
+
+static const char *cacheModeName(FlashMode_t m) {
+  switch (m) {
+    case FM_QIO:  return "QIO";
+    case FM_QOUT: return "QOUT";
+    case FM_DIO:  return "DIO";
+    case FM_DOUT: return "DOUT";
+    default:      return "other";
+  }
+}
+
+static const char *apiModeName(esp_flash_io_mode_t m) {
+  switch (m) {
+    case SPI_FLASH_SLOWRD: return "SLOW";
+    case SPI_FLASH_FASTRD: return "FAST";
+    case SPI_FLASH_DOUT:   return "DOUT";
+    case SPI_FLASH_DIO:    return "DIO";
+    case SPI_FLASH_QOUT:   return "QOUT";
+    case SPI_FLASH_QIO:    return "QIO";
+    default:               return "other";
+  }
+}
+
+static void printFlashInfo() {
+  notef("chip %s rev %d | core %d.%d.%d | PSRAM %u KB", ESP.getChipModel(), (int)ESP.getChipRevision(),
+        ESP_ARDUINO_VERSION_MAJOR, ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH,
+        (unsigned)(ESP.getPsramSize() / 1024));
+  notef("flash %u MB @ %u MHz | cache read mode %s | esp_flash API read mode %s",
+        (unsigned)(ESP.getFlashChipSize() >> 20), (unsigned)(ESP.getFlashChipSpeed() / 1000000),
+        cacheModeName(ESP.getFlashChipMode()),
+        esp_flash_default_chip ? apiModeName(esp_flash_default_chip->read_mode) : "none");
+}
+
+// The chip booted from the running slot, so its first byte must read back as E9.
+// BAD means the esp_flash API returns wrong data, and Update.end() will fail with "Flash Read Failed".
+static void flashSelfCheck(const char *when) {
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  uint8_t b[4] = {0};
+  esp_err_t e = run ? esp_partition_read(run, 0, b, sizeof(b)) : ESP_FAIL;
+  notef("flash check [%s]: %02X %02X %02X %02X -> %s (%s)", when, b[0], b[1], b[2], b[3],
+        (e == ESP_OK && b[0] == 0xE9) ? "OK" : "BAD", esp_err_to_name(e));
 }
 
 static int64_t timestampMs(bool &synced) {
@@ -254,12 +329,13 @@ static void handlePacket(const SensorPacket &p) {
            "{\"device_id\":\"node-%u\",\"ts\":%lld,\"ts_synced\":%s,\"seq\":%u,\"uptime_ms\":%lu,"
            "\"temp_c\":%.1f,\"humidity\":%.1f,\"light\":%u,\"noise\":%u,"
            "\"pm25\":%.1f,\"gas_idx\":%.1f,\"gas_warm\":%s,"
-           "\"comfort\":%.1f,\"comfort_index\":%d,\"label\":\"%s\",\"gw_ms\":%lu,\"simulated\":%s}",
+           "\"comfort\":%.1f,\"comfort_index\":%d,\"label\":\"%s\",\"gw_ms\":%lu,\"simulated\":%s,\"ota_updated\":%s}",
            p.nodeId, (long long)ts, synced ? "true" : "false", p.seq, (unsigned long)p.uptimeMs,
            p.tempC, p.humidity, p.light, p.noise,
            gAir.pm25, gAir.gasIdx, gAir.gasWarm ? "true" : "false",
            score, idx, comfortLabel(idx), (unsigned long)millis(),
-           (SIM_ENABLED && SIM_MARK_SIMULATED && simNodesIsActive(p.nodeId)) ? "true" : "false");
+           (SIM_ENABLED && SIM_MARK_SIMULATED && simNodesIsActive(p.nodeId)) ? "true" : "false",
+           gOtaUpdated ? "true" : "false");
   if (len < 0 || len >= (int)sizeof(r.json)) {
     logf("ai record too long, dropped node=%u seq=%u", p.nodeId, p.seq);
     return;
@@ -309,7 +385,101 @@ static void senseAiTask(void *) {
   }
 }
 
+// ---------------- OTA via AWS IoT Jobs ----------------
+
+// Connect and subscribe. setOptions(..., cleanSession=true, ...) means every new connection
+// starts with NO subscriptions, so any reconnect has to subscribe again.
+// askForNextJob=false right after an OTA attempt, so the job we just ran is not fetched again.
+static bool mqttConnect(bool askForNextJob) {
+  if (!gMqtt.connect(THINGNAME)) {
+    logf("cloud MQTT connect failed (err %d)", (int)gMqtt.lastError());
+    return false;
+  }
+  gMqtt.subscribe("esp32/sub");
+  gMqtt.subscribe(gJobsPrefix + "notify-next");
+  gMqtt.subscribe(gJobsPrefix + "$next/get/accepted");
+  if (askForNextJob) gMqtt.publish(gJobsPrefix + "$next/get", String("{}"));
+  return true;
+}
+
+static void jobUpdate(const String &id, const char *status, const String &msg = "") {
+  String body = String("{\"status\":\"") + status + "\",\"statusDetails\":{\"msg\":\"" + msg + "\"}}";
+  gMqtt.publish(gJobsPrefix + id + "/update", body);
+}
+
+static void handleJob() {
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  DynamicJsonDocument doc(4096);
+#endif
+  DeserializationError jerr = deserializeJson(doc, gJobPayload);
+  gJobPayload = "";
+  if (jerr) return;
+  JsonObject ex = doc["execution"];
+  if (ex.isNull()) return;
+
+  String id = ex["jobId"] | "";
+  JsonObject d = ex["jobDocument"];
+  if (id == "") return;
+  if (String(d["operation"] | "") != "ota") { jobUpdate(id, "REJECTED", "unknown operation"); return; }
+
+  String ver = d["version"] | "";
+  String url = d["url"] | "";
+  if (ver == "" || !url.startsWith("https://")) { jobUpdate(id, "FAILED", "bad job document"); return; }
+  if (ver == FW_VERSION) { jobUpdate(id, "SUCCEEDED", "already running " + ver); return; }
+
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  const esp_partition_t *nxt = esp_ota_get_next_update_partition(nullptr);
+  if (!nxt || (run && nxt->address == run->address)) {
+    notef("OTA refused: no second app slot. Pick a Partition Scheme with OTA and flash by USB.");
+    jobUpdate(id, "FAILED", "no second OTA partition");
+    return;
+  }
+
+  flashSelfCheck("before OTA");
+
+  jobUpdate(id, "IN_PROGRESS");
+  gMqtt.loop();
+  // Close the MQTT TLS session during the download. Two TLS sessions at once left only ~12 KB of heap.
+  // mqttConnect() below reconnects and resubscribes afterwards.
+  gMqtt.disconnect();
+  notef("OTA start: %s -> %s | target %s @0x%x | free heap %u", FW_VERSION, ver.c_str(),
+        nxt->label, (unsigned)nxt->address, (unsigned)ESP.getFreeHeap());
+
+  WiFiClientSecure c;
+  c.setCACert(AWS_CERT_CA);                       // S3 chains to Amazon Root CA 1, the same root as AWS IoT
+  httpUpdate.rebootOnUpdate(false);
+  gOtaPct = -10;
+  httpUpdate.onProgress([](int cur, int total) {
+    int pct = total > 0 ? (int)(100LL * cur / total) : 0;
+    if (pct >= gOtaPct + 10) { gOtaPct = pct; notef("OTA %d%% (%d / %d bytes)", pct, cur, total); }
+  });
+  t_httpUpdate_return r = httpUpdate.update(c, url);
+
+  // Reconnect AND resubscribe, otherwise the gateway never hears about later jobs.
+  if (!gMqtt.connected()) mqttConnect(false);
+  if (r == HTTP_UPDATE_OK) {
+    jobUpdate(id, "SUCCEEDED", ver);
+    gMqtt.loop();
+    delay(500);
+    notef("OTA done, restarting into %s", ver.c_str());
+    ESP.restart();
+  } else {
+    int code = httpUpdate.getLastError();
+    String err = httpUpdate.getLastErrorString();
+    err.replace("\"", "'");
+    notef("OTA failed (code %d): %s | free heap %u", code, err.c_str(), (unsigned)ESP.getFreeHeap());
+    jobUpdate(id, "FAILED", err);
+  }
+}
+
 static void onMqttMessage(String &topic, String &payload) {
+  if (topic.endsWith("notify-next") || topic.endsWith("$next/get/accepted")) {
+    gJobPayload = payload;
+    gJobPending = true;
+    return;
+  }
   logf("incoming: %s - %s", topic.c_str(), payload.c_str());
 }
 
@@ -325,11 +495,7 @@ static bool cloudEnsureConnected() {
     return false;
   }
   logf("cloud connecting to AWS IoT");
-  if (!gMqtt.connect(THINGNAME)) {
-    logf("cloud MQTT connect failed (err %d)", (int)gMqtt.lastError());
-    return false;
-  }
-  gMqtt.subscribe("esp32/sub");
+  if (!mqttConnect(true)) return false;
   logf("cloud AWS IoT connected");
   return true;
 }
@@ -355,6 +521,7 @@ static void uploadTask(void *) {
   for (;;) {
     Record r;
     if (gMqtt.connected()) gMqtt.loop();
+    if (gJobPending) { gJobPending = false; handleJob(); }
     if (xQueueReceive(uploadQ, &r, pdMS_TO_TICKS(500)) == pdTRUE) {
       if (count == BUF_CAP) {
         head = (head + 1) % BUF_CAP;
@@ -408,14 +575,26 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   gSerialMux = xSemaphoreCreateMutex();
+  {
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    const esp_partition_t *nxt = esp_ota_get_next_update_partition(nullptr);
+    notef("fw %s | running slot %s @0x%x (%u KB) | OTA target %s @0x%x (%u KB)", FW_VERSION,
+          run ? run->label : "?", run ? (unsigned)run->address : 0, run ? (unsigned)(run->size / 1024) : 0,
+          nxt ? nxt->label : "NONE", nxt ? (unsigned)nxt->address : 0, nxt ? (unsigned)(nxt->size / 1024) : 0);
+  }
+  printFlashInfo();
+  flashSelfCheck("boot");
 
   pinMode(PIN_PM_LED, OUTPUT);
   digitalWrite(PIN_PM_LED, HIGH);
   analogReadResolution(12);
+  analogReadMilliVolts(PIN_PM_VO);
+  analogReadMilliVolts(PIN_MQ135);
 
   gauge.setPeriodHertz(50);
   gauge.attach(PIN_SERVO, 500, 2400);
   gauge.write(90);
+  flashSelfCheck("after pins/ADC/servo");
 
   rawQ    = xQueueCreate(16, sizeof(RxItem));
   sampleQ = xQueueCreate(16, sizeof(SensorPacket));
@@ -443,6 +622,7 @@ void setup() {
     esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
   }
   logf("gw MAC (paste into node GATEWAY_MAC): %s", WiFi.macAddress().c_str());
+  flashSelfCheck("after Wi-Fi");
 
   gNet.setCACert(AWS_CERT_CA);
   gNet.setCertificate(AWS_CERT_CRT);
@@ -450,13 +630,15 @@ void setup() {
   gMqtt.begin(AWS_IOT_ENDPOINT, 8883, gNet);
   gMqtt.setOptions(60, true, 5000);
   gMqtt.onMessage(onMqttMessage);
+  gJobsPrefix = String("$aws/things/") + THINGNAME + "/jobs/";
 
   if (esp_now_init() != ESP_OK) { logf("gw ESP-NOW init failed"); while (true) delay(1000); }
   esp_now_register_recv_cb(onRecv);
+  flashSelfCheck("after ESP-NOW");
 
   xTaskCreate(rxTask,      "rx",     4096, nullptr, 5, nullptr);
   xTaskCreate(senseAiTask, "senseAI", 6144, nullptr, 3, nullptr);
-  xTaskCreate(uploadTask,  "upload", 12288, nullptr, 1, nullptr);
+  xTaskCreate(uploadTask,  "upload", 16384, nullptr, 1, nullptr);   // TLS + OTA download need a big stack
 #if SIM_ENABLED
   xTaskCreate(simNodeTask, "sim",    4096, nullptr, 2, nullptr);
 #endif
