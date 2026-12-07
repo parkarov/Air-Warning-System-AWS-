@@ -8,6 +8,8 @@
 #include <time.h>
 #include <WiFiClientSecure.h>
 #include <MQTTClient.h>
+#include <HTTPUpdate.h>
+#include <ArduinoJson.h>
 #include "secret.h"
 
 #include "aws_protocol.h"
@@ -46,8 +48,16 @@
 #define PUBLISH_MIN_INTERVAL_MS 55000UL
 #define SIM_NODE_ID_MIN  100
 
+// Change this in every build you send over the air. It must differ from the "version" in the job document.
+#define FW_VERSION       "1.0.0"
+
+// The flag printed in every record as "ota_updated". You set it by hand before building:
+//   0 -> false : the build you flash with the USB cable
+//   1 -> true  : the build you upload to S3 and send over the air
+#define OTA_UPDATED      0
+
 struct RxItem  { uint8_t mac[6]; uint8_t len; bool simulated; uint8_t data[32]; };
-struct Record  { char topic[40]; char json[320]; };
+struct Record  { char topic[40]; char json[352]; };
 struct AirReading { float pm25; float gasIdx; bool gasWarm; };
 struct NodeState { bool used; uint8_t id; SensorPacket pkt; uint32_t lastRxMs; float score; uint32_t lastPubMs; bool everPub; };
 struct Features { float tempC, humidity, noise, light, pm25, gasIdx; };
@@ -60,7 +70,11 @@ static AirReading gAir = {0, 0, false};
 static NodeState gNodes[MAX_NODES];
 static SemaphoreHandle_t gSerialMux;
 static WiFiClientSecure gNet;
-static MQTTClient gMqtt(512);
+static MQTTClient gMqtt(4096);           // big enough for an IoT Jobs message (the signed download link is >1000 bytes)
+static String gJobsPrefix;
+static String gJobPayload;
+static volatile bool gJobPending = false;
+static const bool gOtaUpdated = (OTA_UPDATED != 0);
 
 static void logf(const char *fmt, ...) {
 #if LOG_ENABLED
@@ -86,6 +100,18 @@ static void warnf(const char *fmt, ...) {
   va_end(ap);
   if (gSerialMux) xSemaphoreTake(gSerialMux, portMAX_DELAY);
   Serial.print("# WARNING: ");
+  Serial.println(buf);
+  if (gSerialMux) xSemaphoreGive(gSerialMux);
+}
+
+static void notef(const char *fmt, ...) {
+  char buf[160];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (gSerialMux) xSemaphoreTake(gSerialMux, portMAX_DELAY);
+  Serial.print("# ");
   Serial.println(buf);
   if (gSerialMux) xSemaphoreGive(gSerialMux);
 }
@@ -249,12 +275,13 @@ static void handlePacket(const SensorPacket &p) {
            "{\"device_id\":\"node-%u\",\"ts\":%lld,\"ts_synced\":%s,\"seq\":%u,\"uptime_ms\":%lu,"
            "\"temp_c\":%.1f,\"humidity\":%.1f,\"light\":%u,\"noise\":%u,"
            "\"pm25\":%.1f,\"gas_idx\":%.1f,\"gas_warm\":%s,"
-           "\"comfort\":%.1f,\"comfort_index\":%d,\"label\":\"%s\",\"gw_ms\":%lu,\"simulated\":%s}",
+           "\"comfort\":%.1f,\"comfort_index\":%d,\"label\":\"%s\",\"gw_ms\":%lu,\"simulated\":%s,\"ota_updated\":%s}",
            p.nodeId, (long long)ts, synced ? "true" : "false", p.seq, (unsigned long)p.uptimeMs,
            p.tempC, p.humidity, p.light, p.noise,
            gAir.pm25, gAir.gasIdx, gAir.gasWarm ? "true" : "false",
            score, idx, comfortLabel(idx), (unsigned long)millis(),
-           p.nodeId >= SIM_NODE_ID_MIN ? "true" : "false");
+           p.nodeId >= SIM_NODE_ID_MIN ? "true" : "false",
+           gOtaUpdated ? "true" : "false");
   if (len < 0 || len >= (int)sizeof(r.json)) {
     logf("ai record too long, dropped node=%u seq=%u", p.nodeId, p.seq);
     return;
@@ -304,7 +331,64 @@ static void senseAiTask(void *) {
   }
 }
 
+// ---------------- OTA via AWS IoT Jobs ----------------
+static void jobUpdate(const String &id, const char *status, const String &msg = "") {
+  String body = String("{\"status\":\"") + status + "\",\"statusDetails\":{\"msg\":\"" + msg + "\"}}";
+  gMqtt.publish(gJobsPrefix + id + "/update", body);
+}
+
+static void handleJob() {
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  DynamicJsonDocument doc(4096);
+#endif
+  DeserializationError jerr = deserializeJson(doc, gJobPayload);
+  gJobPayload = "";
+  if (jerr) return;
+  JsonObject ex = doc["execution"];
+  if (ex.isNull()) return;
+
+  String id = ex["jobId"] | "";
+  JsonObject d = ex["jobDocument"];
+  if (id == "") return;
+  if (String(d["operation"] | "") != "ota") { jobUpdate(id, "REJECTED", "unknown operation"); return; }
+
+  String ver = d["version"] | "";
+  String url = d["url"] | "";
+  if (ver == "" || !url.startsWith("https://")) { jobUpdate(id, "FAILED", "bad job document"); return; }
+  if (ver == FW_VERSION) { jobUpdate(id, "SUCCEEDED", "already running " + ver); return; }
+
+  notef("OTA start: %s -> %s", FW_VERSION, ver.c_str());
+  jobUpdate(id, "IN_PROGRESS");
+  gMqtt.loop();
+
+  WiFiClientSecure c;
+  c.setCACert(AWS_CERT_CA);                       // S3 chains to Amazon Root CA 1, the same root as AWS IoT
+  httpUpdate.rebootOnUpdate(false);
+  t_httpUpdate_return r = httpUpdate.update(c, url);
+
+  if (!gMqtt.connected()) gMqtt.connect(THINGNAME);   // the download is long enough for the MQTT link to drop
+  if (r == HTTP_UPDATE_OK) {
+    jobUpdate(id, "SUCCEEDED", ver);
+    gMqtt.loop();
+    delay(500);
+    notef("OTA done, restarting into %s", ver.c_str());
+    ESP.restart();
+  } else {
+    String err = httpUpdate.getLastErrorString();
+    err.replace("\"", "'");
+    notef("OTA failed: %s", err.c_str());
+    jobUpdate(id, "FAILED", err);
+  }
+}
+
 static void onMqttMessage(String &topic, String &payload) {
+  if (topic.endsWith("notify-next") || topic.endsWith("$next/get/accepted")) {
+    gJobPayload = payload;
+    gJobPending = true;
+    return;
+  }
   logf("incoming: %s - %s", topic.c_str(), payload.c_str());
 }
 
@@ -325,6 +409,9 @@ static bool cloudEnsureConnected() {
     return false;
   }
   gMqtt.subscribe("esp32/sub");
+  gMqtt.subscribe(gJobsPrefix + "notify-next");
+  gMqtt.subscribe(gJobsPrefix + "$next/get/accepted");
+  gMqtt.publish(gJobsPrefix + "$next/get", String("{}"));
   logf("cloud AWS IoT connected");
   return true;
 }
@@ -350,6 +437,7 @@ static void uploadTask(void *) {
   for (;;) {
     Record r;
     if (gMqtt.connected()) gMqtt.loop();
+    if (gJobPending) { gJobPending = false; handleJob(); }
     if (xQueueReceive(uploadQ, &r, pdMS_TO_TICKS(500)) == pdTRUE) {
       if (count == BUF_CAP) {
         head = (head + 1) % BUF_CAP;
@@ -459,13 +547,14 @@ void setup() {
   gMqtt.begin(AWS_IOT_ENDPOINT, 8883, gNet);
   gMqtt.setOptions(60, true, 5000);
   gMqtt.onMessage(onMqttMessage);
+  gJobsPrefix = String("$aws/things/") + THINGNAME + "/jobs/";
 
   if (esp_now_init() != ESP_OK) { logf("gw ESP-NOW init failed"); while (true) delay(1000); }
   esp_now_register_recv_cb(onRecv);
 
   xTaskCreate(rxTask,      "rx",     4096, nullptr, 5, nullptr);
   xTaskCreate(senseAiTask, "senseAI", 6144, nullptr, 3, nullptr);
-  xTaskCreate(uploadTask,  "upload", 12288, nullptr, 1, nullptr);
+  xTaskCreate(uploadTask,  "upload", 16384, nullptr, 1, nullptr);   // TLS + OTA download need a big stack
   xTaskCreate(simNodeTask, "sim",    4096, nullptr, 2, nullptr);
   logf("gw started");
 }
