@@ -1,5 +1,5 @@
 const express = require("express");
-const { reply, startLoading, handleText, sendReport } = require("./Functions/Messages");
+const { reply, startLoading, markAsRead, handleText, sendReport } = require("./Functions/Messages");
 const { verifyLineSignature, verifyCronSecret } = require("./Functions/Verify");
 const app = express();
 
@@ -36,10 +36,11 @@ app.post("/webhook", rawBody, async (req, res) => {
       events
         .filter((event) => event.type === "message" && event.message.type === "text")
         .map(async (event) => {
-          // Loading animation only works in 1-on-1 chats (not groups/rooms)
-          if (event.source.type === "user") {
-            await startLoading(event.source.userId);
-          }
+          // Mark as read + loading animation (loading only works in 1-on-1 chats, not groups/rooms)
+          await Promise.all([
+            markAsRead(event.message.markAsReadToken),
+            event.source.type === "user" && startLoading(event.source.userId),
+          ]);
           const messages = await handleText(event.message.text);
           await reply(event.replyToken, messages);
         })

@@ -2,8 +2,9 @@ const crypto = require("crypto");
 const { getZones, summarize, scoreLabel } = require("./Sensors");
 
 const TOKEN = process.env.LINE_ACCESS_TOKEN;
-// Set DASHBOARD_URL (https://...) to make "View dashboard" open a web page.
-const DASHBOARD_URL = process.env.DASHBOARD_URL;
+// "View dashboard" opens this page. DASHBOARD_URL (https://...) overrides the default.
+const DASHBOARD_URL =
+  (process.env.DASHBOARD_URL || "").trim() || "https://air-warning-system-dashboard.vercel.app/";
 
 async function reply(replyToken, messages) {
   const res = await fetch("https://api.line.me/v2/bot/message/reply", {
@@ -33,6 +34,23 @@ async function startLoading(userId, seconds = 20) {
   });
   if (!res.ok) {
     console.error("LINE loading failed:", res.status, await res.text());
+  }
+}
+
+// Mark the user's messages as read ("Read" under their message), using the
+// markAsReadToken LINE puts on each incoming message event.
+async function markAsRead(markAsReadToken) {
+  if (!markAsReadToken) return;
+  const res = await fetch("https://api.line.me/v2/bot/chat/markAsRead", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + TOKEN,
+    },
+    body: JSON.stringify({ markAsReadToken }),
+  });
+  if (!res.ok) {
+    console.error("LINE markAsRead failed:", res.status, await res.text());
   }
 }
 
@@ -284,42 +302,84 @@ async function sendReport(now = Date.now()) {
   return broadcast(messages, reportRetryKey(now));
 }
 
+// Every command and the names that trigger it (case doesn't matter). The help message is built
+// from this list, so a command added here is always listed there too.
+const COMMANDS = [
+  {
+    names: ["hi", "hello", "hey", "menu", "สวัสดี", "หวัดดี", "เมนู"],
+    help: "show the menu",
+    run: () => [menuMessage("สวัสดีสมาชิกแห่งจักพรรดิกุ้งที่ 1\nวันนี้ข้าสามารถช่วยอะไรเจ้าได้หรือไม่")],
+  },
+  {
+    names: ["help", "commands", "ช่วย", "ช่วยเหลือ", "คำสั่ง"],
+    help: "list every command",
+    run: () => [{ type: "text", text: helpText() }, menuMessage("เลือกเมนูด้านล่างได้เลย")],
+  },
+  {
+    names: ["air status", "air", "air quality", "อากาศ", "คุณภาพอากาศ", "สถานะอากาศ"],
+    help: "air at each location",
+    run: () => airStatus(),
+  },
+  {
+    names: ["1st zone", "zone 1", "zone a", "1st floor", "first floor", "โซน 1", "โซน a", "ชั้น 1", "ชั้นหนึ่ง"],
+    help: "every reading on the 1st floor",
+    run: () => zoneStatus("1st floor"),
+  },
+  {
+    names: ["report", "best", "รายงาน", "ดีที่สุด"],
+    help: "best places and zones",
+    run: async () => (await reportMessages()) || NO_DATA,
+  },
+  {
+    names: ["dashboard", "view dashboard", "dash", "web", "website", "link", "แดชบอร์ด", "แดชบอด", "แดชบอท", "เว็บ", "ลิงก์", "ลิ้งค์"],
+    help: "link to the web dashboard",
+    run: () => [{ type: "text", text: `Dashboard: ${DASHBOARD_URL}` }],
+  },
+  {
+    names: ["status", "สถานะ"],
+    help: "check the bot is running",
+    run: () => [{ type: "text", text: "All systems OK" }],
+  },
+];
+
+// Commands followed by a value, e.g. "temp 30".
+const ARG_COMMANDS = [
+  {
+    names: ["temp", "อุณหภูมิ"],
+    usage: "<number>",
+    help: "set the temperature threshold",
+    run: (arg) => {
+      const value = Number(arg);
+      if (arg === "" || Number.isNaN(value)) return [{ type: "text", text: "Usage: temp <number>" }];
+      return [{ type: "text", text: `Threshold set to ${value}°C` }];
+    },
+  },
+];
+
+const BY_NAME = new Map(COMMANDS.flatMap((c) => c.names.map((n) => [n, c])));
+
+function helpText() {
+  const lines = [
+    ...COMMANDS.map((c) => `• ${c.names.join(" / ")}\n   ${c.help}`),
+    ...ARG_COMMANDS.map((c) => `• ${c.names.map((n) => `${n} ${c.usage}`).join(" / ")}\n   ${c.help}`),
+  ];
+  return [
+    "Commands:",
+    ...lines,
+    "",
+    "A report of the best places and zones is sent daily at 09:00, 12:00 and 16:00.",
+  ].join("\n");
+}
+
 async function handleText(text) {
-  const msg = text.trim().toLowerCase();
+  const msg = text.trim().toLowerCase().replace(/\s+/g, " ");
 
-  // exact matches
-  switch (msg) {
-    case "hi":
-    case "hello":
-    case "สวัสดี":
-      return [menuMessage("สวัสดีสมาชิกแห่งจักพรรดิกุ้งที่ 1\nวันนี้ข้าสามารถช่วยอะไรเจ้าได้หรือไม่")];
-    case "help":
-    case "ช่วย":
-      return [
-        { type: "text", text: "Commands: hi, air status, 1st zone, report, status, temp <number>\nA report of the best places and zones is sent daily at 09:00, 12:00 and 16:00." },
-        menuMessage("เลือกเมนูด้านล่างได้เลย"),
-      ];
-    case "status":
-      return [{ type: "text", text: "All systems OK" }];
+  const command = BY_NAME.get(msg);
+  if (command) return command.run();
 
-    // menu buttons
-    case "air status":
-      return airStatus();
-    case "1st zone":
-      return zoneStatus("1st floor");
-    case "report":
-    case "best":
-    case "รายงาน":
-      return (await reportMessages()) || NO_DATA;
-    case "view dashboard":
-      return [{ type: "text", text: "Dashboard link is not set yet (DASHBOARD_URL)." }];
-  }
-
-  // commands with arguments, e.g. "temp 30"
-  if (msg.startsWith("temp ")) {
-    const value = Number(msg.slice(5));
-    if (Number.isNaN(value)) return [{ type: "text", text: "Usage: temp <number>" }];
-    return [{ type: "text", text: `Threshold set to ${value}°C` }];
+  for (const c of ARG_COMMANDS) {
+    const name = c.names.find((n) => msg === n || msg.startsWith(n + " "));
+    if (name) return c.run(msg.slice(name.length).trim());
   }
 
   // fallback
@@ -327,4 +387,4 @@ async function handleText(text) {
   return [menuMessage(`Sorry, I don't know "${shown}". Choose an option below.`)];
 }
 
-module.exports = { reply, startLoading, handleText, menuMessage, reportMessages, reportRetryKey, sendReport };
+module.exports = { reply, startLoading, markAsRead, handleText, menuMessage, reportMessages, reportRetryKey, sendReport };
