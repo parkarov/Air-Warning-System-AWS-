@@ -60,8 +60,6 @@ type ZoneDetailsProps = {
 };
 
 export default function ZoneDetails({ location, zone }: ZoneDetailsProps) {
-  // The chart follows PM2.5 for now; falls back to the first location sensor.
-  const chartSensor = location.sensors.find((s) => s.name === "PM2.5") ?? location.sensors[0];
 
   return (
     <div className="flex flex-col gap-4 rounded-sm border border-white/60 bg-[#F1F8FC]/50 p-4 shadow-[0_2px_6px_rgba(0,0,0,0.2)]">
@@ -85,7 +83,8 @@ export default function ZoneDetails({ location, zone }: ZoneDetailsProps) {
       <SensorGroup title="Location sensors" sensors={location.sensors} />
       <SensorGroup title="Zone sensors" sensors={zone.sensors} />
 
-      {chartSensor && <SensorChart sensor={chartSensor} />}
+      {/* Starts on PM2.5; the chips switch between every sensor with history. */}
+      <SensorChart sensors={[...location.sensors, ...zone.sensors]} initial="PM2.5" />
     </div>
   );
 }

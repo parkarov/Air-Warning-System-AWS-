@@ -6,12 +6,20 @@ export const forecastLabel: Record<Forecast, string> = {
   down: "Worsening",
 };
 
+/** One point of a sensor's history. */
+export type Sample = { ts: number; value: number };
+
+/** A sensor's recent values, oldest first. `simulated` marks generated sample data (no device yet). */
+export type SensorHistory = { points: Sample[]; simulated: boolean };
+
 /** One sensor reading. `value` is a string for non-numeric sensors (e.g. a status). */
 export type Sensor = {
   name: string;
   value: number | string;
   unit?: string;
   forecast: Forecast;
+  /** Recent values for the explore-page chart. */
+  history?: SensorHistory;
 };
 
 /** One monitored zone (sensor area) inside a location. */

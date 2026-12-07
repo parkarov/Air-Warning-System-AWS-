@@ -1,3 +1,6 @@
+const crypto = require("crypto");
+const { getZones, summarize, scoreLabel } = require("./Sensors");
+
 const TOKEN = process.env.LINE_ACCESS_TOKEN;
 // Set DASHBOARD_URL (https://...) to make "View dashboard" open a web page.
 const DASHBOARD_URL = process.env.DASHBOARD_URL;
@@ -33,6 +36,25 @@ async function startLoading(userId, seconds = 20) {
   }
 }
 
+// Push to every friend of the bot. `retryKey` (a UUID) makes LINE drop a repeat of the same
+// broadcast for 24 h: it answers 409 instead of sending twice.
+// Returns "sent", "duplicate" or "failed".
+async function broadcast(messages, retryKey) {
+  const res = await fetch("https://api.line.me/v2/bot/message/broadcast", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + TOKEN,
+      ...(retryKey && { "X-Line-Retry-Key": retryKey }),
+    },
+    body: JSON.stringify({ messages }),
+  });
+  if (res.ok) return "sent";
+  if (res.status === 409) return "duplicate";
+  console.error("LINE broadcast failed:", res.status, await res.text());
+  return "failed";
+}
+
 // Flex "rich message" with the three menu buttons.
 // Message actions make the user "type" the label, so handleText below picks it up.
 function menuMessage(title) {
@@ -64,7 +86,205 @@ function menuMessage(title) {
   };
 }
 
-function handleText(text) {
+// ---- Live sensor cards ----
+
+// Same colours as the dashboard's Best / Worst headings.
+const LABEL_COLOR = { GOOD: "#1B7A43", FAIR: "#B7791F", POOR: "#A3302A" };
+const NO_DATA = [{ type: "text", text: "Sensor data is unavailable right now. Please try again in a moment." }];
+
+function timeAgo(ts) {
+  const at = new Date(ts).toLocaleString("en-GB", {
+    timeZone: "Asia/Bangkok",
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const min = Math.round((Date.now() - ts) / 60000);
+  const ago = min < 1 ? "just now" : min < 60 ? `${min} min ago` : `${Math.round(min / 60)} h ago`;
+  return `Updated ${at} (${ago})`;
+}
+
+const row = (name, value) => ({
+  type: "box",
+  layout: "horizontal",
+  contents: [
+    { type: "text", text: name, size: "sm", color: "#777777", flex: 3 },
+    { type: "text", text: String(value), size: "sm", color: "#333333", align: "end", flex: 4, wrap: true },
+  ],
+});
+
+/** A bubble: title, a big score with its GOOD/FAIR/POOR label, rows of readings, update time. */
+function readingCard({ title, subtitle, score, label, rows, updatedAt }) {
+  const color = LABEL_COLOR[label] || "#474747";
+  return {
+    type: "flex",
+    altText: `${title}: ${score}/100 ${label}`,
+    contents: {
+      type: "bubble",
+      body: {
+        type: "box",
+        layout: "vertical",
+        spacing: "md",
+        contents: [
+          { type: "text", text: title, weight: "bold", size: "lg", wrap: true },
+          ...(subtitle ? [{ type: "text", text: subtitle, size: "sm", color: "#777777", wrap: true }] : []),
+          {
+            type: "box",
+            layout: "baseline",
+            spacing: "sm",
+            contents: [
+              { type: "text", text: String(score), size: "3xl", weight: "bold", color, flex: 0 },
+              { type: "text", text: `/100  ${label}`, size: "sm", color, flex: 0 },
+            ],
+          },
+          { type: "separator" },
+          { type: "box", layout: "vertical", spacing: "sm", contents: rows },
+          { type: "text", text: timeAgo(updatedAt), size: "xxs", color: "#999999", wrap: true },
+        ],
+      },
+    },
+  };
+}
+
+// "AIR status": building-wide air (PM2.5, gas) per location, plus each live zone's score.
+async function airStatus() {
+  const locations = summarize(await getZones());
+  if (locations.length === 0) return NO_DATA;
+
+  return locations.map((loc) => {
+    const avg = Math.round(loc.zones.reduce((sum, z) => sum + z.score, 0) / loc.zones.length);
+    return readingCard({
+      title: loc.location,
+      subtitle: "Air status",
+      score: avg,
+      label: scoreLabel(avg),
+      rows: [
+        row("PM2.5", `${loc.pm25} µg/m³`),
+        row("Hazardous gas", loc.gas === null ? "Warming up" : loc.gas),
+        ...loc.zones.map((z) =>
+          row(z.description ? `${z.zone} · ${z.description}` : z.zone, `${z.score} ${z.label}`)
+        ),
+      ],
+      updatedAt: loc.updatedAt,
+    });
+  });
+}
+
+// One zone's full reading, e.g. "1st zone" → the zone on the 1st floor.
+async function zoneStatus(description) {
+  const zone = (await getZones()).find((z) => z.description === description);
+  if (!zone) return NO_DATA;
+
+  return [
+    readingCard({
+      title: `${zone.location} · ${zone.zone}`,
+      subtitle: zone.description,
+      score: zone.score,
+      label: zone.label,
+      rows: [
+        row("Temperature", `${zone.temperature} °C`),
+        row("Humidity", `${zone.humidity}% RH`),
+        row("Noise", zone.noise),
+        row("Light", zone.light),
+        row("PM2.5", `${zone.pm25} µg/m³`),
+        row("Hazardous gas", zone.gasWarm ? zone.gasIdx : "Warming up"),
+      ],
+      updatedAt: zone.updatedAt,
+    }),
+  ];
+}
+
+// ---- Scheduled report: best places and zones (also on demand: "report") ----
+
+const REPORT_TOP = 3;
+
+const bangkokTime = (ts, opts) => new Date(ts).toLocaleString("en-GB", { timeZone: "Asia/Bangkok", ...opts });
+
+const rankRow = (rank, name, score, label) => ({
+  type: "box",
+  layout: "horizontal",
+  spacing: "sm",
+  contents: [
+    { type: "text", text: `${rank}.`, size: "sm", color: "#777777", flex: 0 },
+    { type: "text", text: name, size: "sm", color: "#333333", flex: 5, wrap: true },
+    { type: "text", text: `${score} ${label}`, size: "sm", weight: "bold", color: LABEL_COLOR[label] || "#474747", align: "end", flex: 2 },
+  ],
+});
+
+const section = (title, rows) => ({
+  type: "box",
+  layout: "vertical",
+  spacing: "sm",
+  contents: [{ type: "text", text: title, weight: "bold", size: "md", color: "#474747" }, ...rows],
+});
+
+/** Places ranked by their zones' average score, and zones by score, best first (live data only). */
+async function reportMessages(now = Date.now()) {
+  const zones = await getZones();
+  if (zones.length === 0) return null;
+
+  const places = summarize(zones)
+    .map((loc) => {
+      const score = Math.round(loc.zones.reduce((sum, z) => sum + z.score, 0) / loc.zones.length);
+      return { name: loc.location, score, label: scoreLabel(score) };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, REPORT_TOP);
+  const bestZones = [...zones].sort((a, b) => b.score - a.score).slice(0, REPORT_TOP);
+
+  const time = bangkokTime(now, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const top = bestZones[0];
+  return [
+    {
+      type: "flex",
+      altText: `Air report ${time}: best zone ${top.location} ${top.zone} (${top.score} ${top.label})`,
+      contents: {
+        type: "bubble",
+        body: {
+          type: "box",
+          layout: "vertical",
+          spacing: "lg",
+          contents: [
+            {
+              type: "box",
+              layout: "vertical",
+              contents: [
+                { type: "text", text: "Air report", weight: "bold", size: "xl" },
+                { type: "text", text: time, size: "sm", color: "#777777" },
+              ],
+            },
+            { type: "separator" },
+            section("Best places", places.map((p, i) => rankRow(i + 1, p.name, p.score, p.label))),
+            section(
+              "Best zones",
+              bestZones.map((z, i) =>
+                rankRow(i + 1, `${z.location} · ${z.zone}${z.description ? ` (${z.description})` : ""}`, z.score, z.label)
+              )
+            ),
+            { type: "text", text: timeAgo(Math.max(...zones.map((z) => z.updatedAt))), size: "xxs", color: "#999999", wrap: true },
+          ],
+        },
+      },
+    },
+  ];
+}
+
+/** Same date + Bangkok hour → same UUID, so a repeated cron run in that hour isn't sent twice. */
+function reportRetryKey(now = Date.now()) {
+  const slot = bangkokTime(now, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hour12: false });
+  const h = crypto.createHash("sha256").update(`air-report|${slot}`).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** Broadcast the report. Skips sending (no quota used) when there is no live data. */
+async function sendReport(now = Date.now()) {
+  const messages = await reportMessages(now);
+  if (!messages) return "no-data";
+  return broadcast(messages, reportRetryKey(now));
+}
+
+async function handleText(text) {
   const msg = text.trim().toLowerCase();
 
   // exact matches
@@ -76,7 +296,7 @@ function handleText(text) {
     case "help":
     case "ช่วย":
       return [
-        { type: "text", text: "Commands: hi, status, temp <number>" },
+        { type: "text", text: "Commands: hi, air status, 1st zone, report, status, temp <number>\nA report of the best places and zones is sent daily at 09:00, 12:00 and 16:00." },
         menuMessage("เลือกเมนูด้านล่างได้เลย"),
       ];
     case "status":
@@ -84,9 +304,13 @@ function handleText(text) {
 
     // menu buttons
     case "air status":
-      return [{ type: "text", text: "AIR status: OK" }]; // TODO: real sensor data
+      return airStatus();
     case "1st zone":
-      return [{ type: "text", text: "1st zone: OK" }]; // TODO: real zone data
+      return zoneStatus("1st floor");
+    case "report":
+    case "best":
+    case "รายงาน":
+      return (await reportMessages()) || NO_DATA;
     case "view dashboard":
       return [{ type: "text", text: "Dashboard link is not set yet (DASHBOARD_URL)." }];
   }
@@ -103,4 +327,4 @@ function handleText(text) {
   return [menuMessage(`Sorry, I don't know "${shown}". Choose an option below.`)];
 }
 
-module.exports = { reply, startLoading, handleText, menuMessage };
+module.exports = { reply, startLoading, handleText, menuMessage, reportMessages, reportRetryKey, sendReport };
