@@ -6,10 +6,10 @@
 
 #define DHT_PIN   4
 #define DHT_TYPE  DHT11
-#define SOUND_AO  5
+#define SOUND_AO  32
 #define SOUND_DO  6
-#define LDR_HAS_ANALOG 0   // 1 = โมดูล 4 pin (มี AO), 0 = โมดูล 3 pin (มีแค่ DO)
-#define LDR_PIN 7          // 4 pin: ต่อ AO / 3 pin: ต่อ DO
+#define LDR_HAS_ANALOG 1   // 1 = โมดูล 4 pin (มี AO), 0 = โมดูล 3 pin (มีแค่ DO)
+#define LDR_PIN 33          // 4 pin: ต่อ AO / 3 pin: ต่อ DO
 
 #define BUFFER_SIZE 2048
 #define SEND_INTERVAL_MS 1000   // DHT11 อ่านได้ไม่เร็วกว่า ~1 วินาที/ครั้ง
