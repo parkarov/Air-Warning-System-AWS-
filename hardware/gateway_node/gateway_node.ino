@@ -26,7 +26,7 @@
 
 #define PM_DIVIDER_RATIO 1.5f
 #define MQ_DIVIDER_RATIO 1.5f
-#define PM_CLEAN_AIR_V   0.6f
+#define PM_CLEAN_AIR_V   0.4f
 #define GAS_CLEAN_MV     800.0f
 #define GAS_BAD_MV       2500.0f
 #define GAS_WARMUP_MS    120000UL
