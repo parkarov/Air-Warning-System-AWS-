@@ -1,10 +1,13 @@
 # Air Warning System (AWS)
 
+https://github.com/parkarov/Air-Warning-System-AWS-
+
 Indoor air-quality and comfort monitoring for study spaces. Sensor nodes measure
 temperature, humidity, light and noise in each zone; a gateway adds PM2.5 and gas
 readings, runs a small on-device AI model that rates each zone **GOOD / FAIR / POOR**,
 moves a physical needle gauge, and publishes the readings to AWS IoT Core. A web
 dashboard and a LINE bot show which zones are best to work in.
+
 
 Figma prototype: <https://www.figma.com/proto/ljeFcZjbI6VVqxWPyGynmm/Untitled?node-id=1-2&p=f&t=hp49BX68CsD56IWb-0&scaling=contain&content-scaling=fixed&page-id=0%3A1&starting-point-node-id=1%3A2>
 
