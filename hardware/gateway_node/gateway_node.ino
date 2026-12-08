@@ -26,7 +26,7 @@
 
 #define PM_DIVIDER_RATIO 1.5f
 #define MQ_DIVIDER_RATIO 1.5f
-#define PM_CLEAN_AIR_V   0.6f
+#define PM_CLEAN_AIR_V   0.4f
 #define GAS_CLEAN_MV     800.0f
 #define GAS_BAD_MV       2500.0f
 #define GAS_WARMUP_MS    120000UL
@@ -35,6 +35,18 @@
 
 #define GAUGE_NODE_ID    1
 #define NODE_STALE_MS    150000UL
+
+// Gauge needle: one fixed angle per comfort label of node GAUGE_NODE_ID.
+#define GAUGE_ANGLE_POOR       30
+#define GAUGE_ANGLE_FAIR       100
+#define GAUGE_ANGLE_GOOD       160
+#define GAUGE_ANGLE_START      90      // before the first label arrives (or while the gas sensor warms up)
+#define SERVO_MIN_US           500
+#define SERVO_MAX_US           2400
+#define SERVO_STEP_DEG         2       // move in small steps so the SG90 does not slam
+#define SERVO_STEP_MS          20
+#define SERVO_SETTLE_MS        500     // keep the PWM on this long after the last step, then let go
+#define SERVO_MOVE_TIMEOUT_MS  3000UL  // a move still running after this is abandoned and the PWM cut
 #define AIR_PERIOD_MS    10000UL
 
 #define BUF_CAP          64
@@ -46,12 +58,12 @@
 #define SERIAL_ECHO           1
 
 #define LOG_ENABLED      0
-#define PUBLISH_MIN_INTERVAL_MS 55000UL
+#define PUBLISH_MIN_INTERVAL_MS 55000UL   // at most one cloud record per node this often (real and simulated nodes)
 
 // Simulated nodes (sim_nodes.h): node-2 and node-3 run inside this gateway and look like two
 // more sensor_node.ino boards. If a real node shows up with one of their ids, that one stops.
 #define SIM_ENABLED        1   // 0 = real ESP-NOW nodes only
-#define SIM_MARK_SIMULATED 0   // 1 = publish "simulated":true for them; 0 = same as a real node
+#define SIM_MARK_SIMULATED 1   // 1 = publish "simulated":true for them; 0 = same as a real node
 
 // Change this in every build you send over the air. It must differ from the "version" in the job document.
 #define FW_VERSION       "1.0.0"
@@ -64,10 +76,13 @@
 struct RxItem  { uint8_t mac[6]; uint8_t len; bool simulated; uint8_t data[32]; };
 struct Record  { char topic[40]; char json[352]; };
 struct AirReading { float pm25; float gasIdx; bool gasWarm; };
-struct NodeState { bool used; uint8_t id; SensorPacket pkt; uint32_t lastRxMs; float score; uint32_t lastPubMs; bool everPub; };
+struct NodeState { bool used; uint8_t id; SensorPacket pkt; uint32_t lastRxMs; float score; int8_t comfortIdx; uint32_t lastPubMs; bool everPub; };
 struct Features { float tempC, humidity, noise, light, pm25, gasIdx; };
 
 static_assert(sizeof(SensorPacket) <= 32, "SensorPacket must fit RxItem.data");
+// The longest normal move (POOR <-> GOOD) must finish well inside the timeout, or every full swing would be cut off.
+static_assert(((GAUGE_ANGLE_GOOD - GAUGE_ANGLE_POOR + SERVO_STEP_DEG - 1) / SERVO_STEP_DEG) * SERVO_STEP_MS * 2
+              <= SERVO_MOVE_TIMEOUT_MS, "SERVO_MOVE_TIMEOUT_MS is too short for a POOR<->GOOD move");
 
 static QueueHandle_t rawQ, sampleQ, uploadQ;
 static Servo gauge;
@@ -81,6 +96,7 @@ static String gJobPayload;
 static volatile bool gJobPending = false;
 static const bool gOtaUpdated = (OTA_UPDATED != 0);
 static int gOtaPct = -10;                // last OTA progress step printed
+static volatile int gGaugeTarget = -1;   // degrees wanted by senseAiTask, -1 = hold; gaugeTask moves the servo
 
 static void logf(const char *fmt, ...) {
 #if LOG_ENABLED
@@ -317,6 +333,7 @@ static void handlePacket(const SensorPacket &p) {
   n->pkt = p;
   n->lastRxMs = millis();
   n->score = score;
+  n->comfortIdx = (int8_t)idx;
 
   bool synced;
   int64_t ts = timestampMs(synced);
@@ -345,9 +362,18 @@ static void handlePacket(const SensorPacket &p) {
   n->everPub = true;
 }
 
+static int gaugeAngleFor(int comfortIdx) {
+  switch (comfortIdx) {
+    case 2:  return GAUGE_ANGLE_GOOD;
+    case 1:  return GAUGE_ANGLE_FAIR;
+    case 0:  return GAUGE_ANGLE_POOR;
+    default: return -1;                  // -1 = gas not warm yet, no label
+  }
+}
+
+// Runs in senseAiTask (the owner of gNodes): picks the needle angle from node GAUGE_NODE_ID's label.
+// It only sets gGaugeTarget; gaugeTask does the actual movement.
 static void updateGauge() {
-  static float gaugeScore = 0;
-  static bool init = false;
   static uint8_t logDiv = 0;
 
   NodeState *n = findNode(GAUGE_NODE_ID, false);
@@ -355,16 +381,63 @@ static void updateGauge() {
     if (logDiv++ % 10 == 0) logf("gauge node missing/stale, holding position");
     return;
   }
-  if (n->score < 0) {
+  int angle = gaugeAngleFor(n->comfortIdx);
+  if (angle < 0) {
     if (logDiv++ % 10 == 0) logf("gauge gas not warm, holding position");
     return;
   }
-  if (!init) { gaugeScore = n->score; init = true; }
-  else gaugeScore += 0.3f * (n->score - gaugeScore);
+  if (angle != gGaugeTarget)
+    notef("gauge node=%u label %s -> %d deg", GAUGE_NODE_ID, comfortLabel(n->comfortIdx), angle);
+  gGaugeTarget = angle;
+}
 
-  int angle = (int)((100.0f - gaugeScore) * 1.8f);
-  gauge.write(angle);
-  if (logDiv++ % 5 == 0) logf("gauge node=%u score=%.1f angle=%d", GAUGE_NODE_ID, gaugeScore, angle);
+static void gaugeAttach() {
+  if (gauge.attached()) return;
+  gauge.setPeriodHertz(50);
+  gauge.attach(PIN_SERVO, SERVO_MIN_US, SERVO_MAX_US);
+}
+
+// Moves the needle toward gGaugeTarget in SERVO_STEP_DEG steps.
+// The SG90 cannot report where it is, so "taking too long" is judged by time:
+//  - after reaching the target, the PWM stays on for SERVO_SETTLE_MS and is then cut, so a blocked
+//    or jittering servo stops pushing and buzzing;
+//  - if a move is still running after SERVO_MOVE_TIMEOUT_MS, it is abandoned and the PWM cut.
+//    It is not retried; the servo moves again only when the label changes.
+static void gaugeTask(void *) {
+  enum { G_IDLE, G_MOVING, G_SETTLING } st = G_SETTLING;   // setup() attached it and wrote GAUGE_ANGLE_START
+  int current = GAUGE_ANGLE_START;   // last angle sent to the servo
+  int target  = GAUGE_ANGLE_START;   // angle of the current (or last) move
+  uint32_t t0 = millis();            // start of the move, or of the settle
+
+  for (;;) {
+    int want = gGaugeTarget;
+    if (want >= 0 && want != target) {                 // new label: start a move from where we left off
+      target = want;
+      gaugeAttach();
+      gauge.write(current);
+      st = G_MOVING;
+      t0 = millis();
+    }
+
+    if (st == G_MOVING) {
+      if (millis() - t0 > SERVO_MOVE_TIMEOUT_MS) {
+        gauge.detach();
+        st = G_IDLE;
+        warnf("gauge move to %d deg took longer than %lu ms, servo stopped at %d deg", target,
+              (unsigned long)SERVO_MOVE_TIMEOUT_MS, current);
+      } else {
+        int d = target - current;
+        current += (abs(d) <= SERVO_STEP_DEG) ? d : (d > 0 ? SERVO_STEP_DEG : -SERVO_STEP_DEG);
+        gauge.write(current);
+        if (current == target) { st = G_SETTLING; t0 = millis(); }
+      }
+    } else if (st == G_SETTLING && millis() - t0 >= SERVO_SETTLE_MS) {
+      gauge.detach();
+      st = G_IDLE;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(SERVO_STEP_MS));
+  }
 }
 
 static void senseAiTask(void *) {
@@ -591,9 +664,8 @@ void setup() {
   analogReadMilliVolts(PIN_PM_VO);
   analogReadMilliVolts(PIN_MQ135);
 
-  gauge.setPeriodHertz(50);
-  gauge.attach(PIN_SERVO, 500, 2400);
-  gauge.write(90);
+  gaugeAttach();
+  gauge.write(GAUGE_ANGLE_START);    // gaugeTask lets go of it after SERVO_SETTLE_MS
   flashSelfCheck("after pins/ADC/servo");
 
   rawQ    = xQueueCreate(16, sizeof(RxItem));
@@ -638,6 +710,7 @@ void setup() {
 
   xTaskCreate(rxTask,      "rx",     4096, nullptr, 5, nullptr);
   xTaskCreate(senseAiTask, "senseAI", 6144, nullptr, 3, nullptr);
+  xTaskCreate(gaugeTask,   "gauge",  4096, nullptr, 4, nullptr);    // above senseAI, whose PM read busy-waits ~200 ms
   xTaskCreate(uploadTask,  "upload", 16384, nullptr, 1, nullptr);   // TLS + OTA download need a big stack
 #if SIM_ENABLED
   xTaskCreate(simNodeTask, "sim",    4096, nullptr, 2, nullptr);

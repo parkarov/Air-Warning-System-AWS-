@@ -17,7 +17,11 @@
 #include <math.h>
 #include "aws_protocol.h"
 
-#define SIM_SEND_PERIOD_MS     5000UL  // = SEND_PERIOD_MS in sensor_node.ino
+// How often each simulated node sends a packet. CHANGE THE SIMULATED INTERVAL HERE.
+// The gateway also turns at most one packet per node into a cloud record every PUBLISH_MIN_INTERVAL_MS
+// (gateway_node.ino). With this >= PUBLISH_MIN_INTERVAL_MS every packet is published; with it shorter,
+// only the first packet after each PUBLISH_MIN_INTERVAL_MS is.
+#define SIM_SEND_PERIOD_MS     60000UL // 1 min (the real sensor_node.ino sends every SEND_PERIOD_MS = 5 s)
 #define SIM_ACK_TIMEOUT_MS     120UL   // = ACK_TIMEOUT_MS in sensor_node.ino
 #define SIM_DHT_FAIL_PER_MILLE 15      // DHT11 read fails: last good value is sent
 #define SIM_ACK_LOST_PER_MILLE 30      // ACK lost: the gateway gets the same seq twice
