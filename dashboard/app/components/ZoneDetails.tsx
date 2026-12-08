@@ -1,5 +1,5 @@
-import { forecastLabel, type LocationRanking, type RankedZone, type Sensor } from "../data/rankings";
-import ForecastIcon from "./ForecastIcon";
+import type { LocationRanking, RankedZone, Sensor } from "../data/rankings";
+import ComfortLabel from "./ComfortLabel";
 import SensorChart from "./SensorChart";
 
 // Fixed locale + time zone so the server and browser render the same text.
@@ -33,11 +33,10 @@ export default function ZoneDetails({ location, zone }: ZoneDetailsProps) {
         </div>
         <div className="shrink-0 text-right">
           <p className="text-sm">Score</p>
-          <p className="flex items-center justify-end gap-1.5 text-xl font-bold tabular-nums">
-            <ForecastIcon forecast={zone.forecast} className="h-4 w-6" />
-            {zone.score}
+          <p className="text-xl font-bold tabular-nums">{zone.score}</p>
+          <p>
+            <ComfortLabel forecast={zone.forecast} className="text-xs font-bold" />
           </p>
-          <p className="text-xs font-bold">{forecastLabel[zone.forecast]}</p>
         </div>
       </div>
 

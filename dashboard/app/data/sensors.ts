@@ -1,7 +1,7 @@
 import "server-only";
 import { cacheLife } from "next/cache";
 import { connection } from "next/server";
-import { zoneForecast, type Forecast, type HistoryPoint, type Location, type MapPin, type Sensor, type Zone } from "./rankings";
+import { forecastFromLabel, zoneForecast, type Forecast, type HistoryPoint, type Location, type MapPin, type Sensor, type Zone } from "./rankings";
 
 // ---- Live feed ----
 // Server-only: the API key never reaches the browser.
@@ -200,10 +200,10 @@ function liveLocationSensors(readings: Reading[]): Sensor[] {
  */
 const USE_MOCK_DATA = process.env.USE_MOCK_DATA?.trim().toLowerCase() === "true";
 
-/** Every zone's forecast is its Good / Fair / Poor rating from the score (mock zones included). */
+/** Mock zones (no live reading) get their Good / Fair / Poor rating from the score; live zones keep the device's label. */
 const withZoneForecast = (loc: Location): Location => ({
   ...loc,
-  zones: loc.zones.map((z) => ({ ...z, forecast: zoneForecast(z.score) })),
+  zones: loc.zones.map((z) => (z.updatedAt ? z : { ...z, forecast: zoneForecast(z.score) })),
 });
 
 /** Each location's zones with the mapped device's latest reading laid over them. */
@@ -223,10 +223,13 @@ async function liveLocations(): Promise<Location[]> {
       const history = here.find(([id]) => DEVICES[id].zone === z.zone)?.[1];
       if (!history) return USE_MOCK_DATA ? [z] : [];
       const r = history[history.length - 1]; // latest
+      const score = Math.min(100, Math.max(0, Math.round(r.comfort))); // keep the score in 0–100 whatever the API sends
       return [
         {
           ...z,
-          score: Math.min(100, Math.max(0, Math.round(r.comfort))), // keep the score in 0–100 whatever the API sends
+          score,
+          // The device's own label; the score-based rating only if it sent none (or an unknown one).
+          forecast: forecastFromLabel(r.label) ?? zoneForecast(score),
           sensors: liveZoneSensors(r),
           updatedAt: r.ts,
           history: toHistory(history),

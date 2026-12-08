@@ -1,5 +1,5 @@
 import type { RankedZone } from "../data/rankings";
-import ForecastIcon from "./ForecastIcon";
+import ComfortLabel from "./ComfortLabel";
 
 type RankingListProps = {
   title?: string;
@@ -9,7 +9,7 @@ type RankingListProps = {
   showLocation?: boolean;
 };
 
-// Location | Score | Forecast — shared by the header row and every card.
+// Location | Score | Comfort — shared by the header row and every card.
 // Padding lives here too, so header labels sit exactly over the card cells.
 const columns =
   "grid grid-cols-[minmax(0,1fr)_2.75rem_3.5rem] items-center gap-1 px-3 lg:grid-cols-[minmax(0,1fr)_4rem_4rem] lg:gap-2";
@@ -27,7 +27,7 @@ export default function RankingList({
       <div className={`${columns} mb-1 text-xs font-normal text-[#6B6B6B]`}>
         <span>{showLocation ? "Location" : "Zone"}</span>
         <span className="text-center">Score</span>
-        <span className="text-center">Forecast</span>
+        <span className="text-center">Comfort</span>
       </div>
 
       <ol className="flex flex-col gap-3">
@@ -51,7 +51,7 @@ export default function RankingList({
             </div>
             <span className="text-center text-base font-bold tabular-nums">{item.score}</span>
             <span className="flex justify-center">
-              <ForecastIcon forecast={item.forecast} />
+              <ComfortLabel forecast={item.forecast} />
             </span>
           </li>
         ))}

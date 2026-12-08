@@ -1,13 +1,25 @@
 export type Forecast = "up" | "steady" | "down";
 
-/** A zone's forecast is its rating from the score (see zoneForecast): up = Good, steady = Fair, down = Poor. */
+/** A zone's comfort rating, from the device's label (see forecastFromLabel): up = Good, steady = Fair, down = Poor. */
 export const forecastLabel: Record<Forecast, string> = {
   up: "Good",
   steady: "Fair",
   down: "Poor",
 };
 
-/** Zone rating from its 0–100 score: above 80 is Good, above 40 is Fair, else Poor. */
+/** Zone rating from the device's comfort label ("GOOD" / "FAIR" / "POOR", any case); undefined if missing or unknown. */
+export function forecastFromLabel(label?: string): Forecast | undefined {
+  switch (label?.trim().toUpperCase()) {
+    case "GOOD":
+      return "up";
+    case "FAIR":
+      return "steady";
+    case "POOR":
+      return "down";
+  }
+}
+
+/** Fallback zone rating from its 0–100 score (no label): above 80 is Good, above 40 is Fair, else Poor. */
 export function zoneForecast(score: number): Forecast {
   if (score > 80) return "up";
   if (score > 40) return "steady";

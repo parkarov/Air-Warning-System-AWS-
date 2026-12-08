@@ -15,13 +15,18 @@ const DEVICES = {
   "node-3": { location: "Central Library", zone: "Zone C", description: "4th floor north side" },
 };
 
-/** The API may return one reading, an array, or an array wrapped in an object. */
+/**
+ * The API returns readings grouped by device: { "node-1": [...], "node-2": [...] }.
+ * Also accepts a flat array, an array wrapped in { items | readings | data | Items }, or a single reading.
+ */
 function toList(json) {
   if (Array.isArray(json)) return json;
   if (json && typeof json === "object") {
     for (const key of ["items", "readings", "data", "Items"]) {
       if (Array.isArray(json[key])) return json[key];
     }
+    const values = Object.values(json);
+    if (values.length > 0 && values.every(Array.isArray)) return values.flat();
     return [json];
   }
   return [];
@@ -29,6 +34,8 @@ function toList(json) {
 
 // The API's response is untrusted input: only readings with every field the right type are used.
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+const optNum = (v) => v === undefined || isNum(v);
+const optBool = (v) => v === undefined || typeof v === "boolean";
 
 function isReading(r) {
   return (
@@ -37,7 +44,7 @@ function isReading(r) {
     typeof r.device_id === "string" &&
     r.device_id.length <= 64 &&
     isNum(r.ts) &&
-    (r.seq === undefined || isNum(r.seq)) &&
+    optNum(r.seq) &&
     isNum(r.pm25) &&
     isNum(r.temp_c) &&
     isNum(r.humidity) &&
@@ -46,8 +53,13 @@ function isReading(r) {
     isNum(r.gas_idx) &&
     typeof r.gas_warm === "boolean" &&
     isNum(r.comfort) &&
+    optNum(r.comfort_index) && // 0 POOR … 2 GOOD (not sent by every device)
     (r.label === undefined || typeof r.label === "string") &&
-    (r.simulated === undefined || typeof r.simulated === "boolean")
+    optBool(r.simulated) &&
+    optBool(r.ts_synced) && // device clock synced, so `ts` is real time
+    optBool(r.ota_updated) &&
+    optNum(r.uptime_ms) &&
+    optNum(r.gw_ms) // gateway uptime when it forwarded the reading
   );
 }
 
@@ -107,8 +119,32 @@ async function getLatestReadings() {
 
 const round1 = (n) => Math.round(n * 10) / 10;
 const score = (comfort) => Math.min(100, Math.max(0, Math.round(comfort))); // 0–100, like the dashboard
-// Same thresholds as the gateway's comfortLabel().
-const scoreLabel = (s) => (s >= 75 ? "GOOD" : s >= 50 ? "FAIR" : "POOR");
+// Ratings, worst first: a label's index is its rank (and matches the API's comfort_index).
+const LABELS = ["POOR", "FAIR", "GOOD"];
+const labelRank = (label) => LABELS.indexOf(label);
+
+// Fallback only, for a reading without a usable label: the dashboard's zoneForecast() thresholds.
+const scoreLabel = (s) => (s > 80 ? "GOOD" : s > 40 ? "FAIR" : "POOR");
+
+/**
+ * A zone's rating is the label AWS sends (the comfort model's verdict, not derived from the score:
+ * a 55 can be GOOD). Without a known label, comfort_index; without that, the score.
+ */
+function zoneLabel(r, score) {
+  const label = typeof r.label === "string" ? r.label.trim().toUpperCase() : "";
+  if (LABELS.includes(label)) return label;
+  if (Number.isInteger(r.comfort_index) && LABELS[r.comfort_index]) return LABELS[r.comfort_index];
+  return scoreLabel(score);
+}
+
+/** Several zones' rating: their labels averaged (POOR 0, FAIR 1, GOOD 2) and rounded. */
+function groupLabel(zones) {
+  const avg = zones.reduce((sum, z) => sum + labelRank(z.label), 0) / zones.length;
+  return LABELS[Math.round(avg)];
+}
+
+/** Best first: by label, then by score within the same label. */
+const byRating = (a, b) => labelRank(b.label) - labelRank(a.label) || b.score - a.score;
 
 /** Live readings for mapped devices, shaped like the dashboard's zones. */
 async function getZones() {
@@ -121,7 +157,7 @@ async function getZones() {
         ...DEVICES[r.device_id],
         deviceId: r.device_id,
         score: s,
-        label: r.label || scoreLabel(s),
+        label: zoneLabel(r, s),
         temperature: round1(r.temp_c),
         humidity: round1(r.humidity),
         noise: r.noise, // raw, unitless (as on the dashboard)
@@ -145,6 +181,8 @@ function summarize(zones) {
     const warm = zs.filter((z) => z.gasWarm);
     return {
       location,
+      score: Math.round(zs.reduce((sum, z) => sum + z.score, 0) / zs.length),
+      label: groupLabel(zs),
       pm25: round1(zs.reduce((sum, z) => sum + z.pm25, 0) / zs.length),
       gas: warm.length ? Math.max(...warm.map((z) => z.gasIdx)) : null, // null = warming up
       zones: zs,
@@ -153,4 +191,4 @@ function summarize(zones) {
   });
 }
 
-module.exports = { getLatestReadings, getZones, summarize, scoreLabel };
+module.exports = { getLatestReadings, getZones, summarize, byRating };

@@ -1,5 +1,5 @@
 import type { LocationRanking } from "../data/rankings";
-import ForecastIcon from "./ForecastIcon";
+import ComfortLabel from "./ComfortLabel";
 
 type ZoneListProps = {
   locations: LocationRanking[];
@@ -7,7 +7,7 @@ type ZoneListProps = {
   onSelect: (location: string, zone: string) => void;
 };
 
-// Rank | Zone | Score | Forecast — shared by the header strip and every row.
+// Rank | Zone | Score | Comfort — shared by the header strip and every row.
 const columns = "grid grid-cols-[2.5rem_minmax(0,1fr)_3.5rem_4rem] items-center px-3";
 
 export default function ZoneList({ locations, selected, onSelect }: ZoneListProps) {
@@ -19,7 +19,7 @@ export default function ZoneList({ locations, selected, onSelect }: ZoneListProp
         <span>Rank</span>
         <span>Zone</span>
         <span className="text-center">Score</span>
-        <span className="text-center">Forecast</span>
+        <span className="text-center">Comfort</span>
       </div>
 
       {locations.map((loc) => (
@@ -50,7 +50,7 @@ export default function ZoneList({ locations, selected, onSelect }: ZoneListProp
                     <span className="truncate text-sm">{z.zone}</span>
                     <span className="text-center font-bold tabular-nums">{z.score}</span>
                     <span className="flex justify-center">
-                      <ForecastIcon forecast={z.forecast} />
+                      <ComfortLabel forecast={z.forecast} />
                     </span>
                   </button>
                 </li>

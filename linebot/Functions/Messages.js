@@ -1,5 +1,5 @@
 const crypto = require("crypto");
-const { getZones, summarize, scoreLabel } = require("./Sensors");
+const { getZones, summarize, byRating } = require("./Sensors");
 
 const TOKEN = process.env.LINE_ACCESS_TOKEN;
 // "View dashboard" opens this page. DASHBOARD_URL (https://...) overrides the default.
@@ -106,8 +106,8 @@ function menuMessage(title) {
 
 // ---- Live sensor cards ----
 
-// Same colours as the dashboard's Best / Worst headings.
-const LABEL_COLOR = { GOOD: "#1B7A43", FAIR: "#B7791F", POOR: "#A3302A" };
+// Same colours as the dashboard's Good / Fair / Poor ratings (ForecastIcon).
+const LABEL_COLOR = { GOOD: "#009951", FAIR: "#BF6A02", POOR: "#C00F0C" };
 const NO_DATA = [{ type: "text", text: "Sensor data is unavailable right now. Please try again in a moment." }];
 
 function timeAgo(ts) {
@@ -170,13 +170,12 @@ async function airStatus() {
   const locations = summarize(await getZones());
   if (locations.length === 0) return NO_DATA;
 
-  return locations.map((loc) => {
-    const avg = Math.round(loc.zones.reduce((sum, z) => sum + z.score, 0) / loc.zones.length);
-    return readingCard({
+  return locations.map((loc) =>
+    readingCard({
       title: loc.location,
       subtitle: "Air status",
-      score: avg,
-      label: scoreLabel(avg),
+      score: loc.score,
+      label: loc.label,
       rows: [
         row("PM2.5", `${loc.pm25} µg/m³`),
         row("Hazardous gas", loc.gas === null ? "Warming up" : loc.gas),
@@ -185,19 +184,26 @@ async function airStatus() {
         ),
       ],
       updatedAt: loc.updatedAt,
-    });
-  });
+    })
+  );
 }
 
-// One zone's full reading, e.g. "1st zone" → the zone on the 1st floor.
-async function zoneStatus(description) {
-  const zone = (await getZones()).find((z) => z.description === description);
+/** The zone with the highest score right now (the first one on a tie). */
+const bestScore = (zones) => zones.reduce((best, z) => (!best || z.score > best.score ? z : best), null);
+
+/** The zone on a given floor, e.g. "1st floor". */
+const onFloor = (description) => (zones) => zones.find((z) => z.description === description);
+
+// One zone's full reading: `pick` chooses it from the live zones, `heading` is shown above its floor.
+async function zoneStatus(pick, heading) {
+  const zone = pick(await getZones());
   if (!zone) return NO_DATA;
 
+  const subtitle = [heading, zone.description].filter(Boolean).join(" · ");
   return [
     readingCard({
       title: `${zone.location} · ${zone.zone}`,
-      subtitle: zone.description,
+      subtitle,
       score: zone.score,
       label: zone.label,
       rows: [
@@ -237,19 +243,16 @@ const section = (title, rows) => ({
   contents: [{ type: "text", text: title, weight: "bold", size: "md", color: "#474747" }, ...rows],
 });
 
-/** Places ranked by their zones' average score, and zones by score, best first (live data only). */
+/** Places and zones, best first: by AWS label, then by score (live data only). */
 async function reportMessages(now = Date.now()) {
   const zones = await getZones();
   if (zones.length === 0) return null;
 
   const places = summarize(zones)
-    .map((loc) => {
-      const score = Math.round(loc.zones.reduce((sum, z) => sum + z.score, 0) / loc.zones.length);
-      return { name: loc.location, score, label: scoreLabel(score) };
-    })
-    .sort((a, b) => b.score - a.score)
+    .map((loc) => ({ name: loc.location, score: loc.score, label: loc.label }))
+    .sort(byRating)
     .slice(0, REPORT_TOP);
-  const bestZones = [...zones].sort((a, b) => b.score - a.score).slice(0, REPORT_TOP);
+  const bestZones = [...zones].sort(byRating).slice(0, REPORT_TOP);
 
   const time = bangkokTime(now, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const top = bestZones[0];
@@ -321,9 +324,14 @@ const COMMANDS = [
     run: () => airStatus(),
   },
   {
-    names: ["1st zone", "zone 1", "zone a", "1st floor", "first floor", "โซน 1", "โซน a", "ชั้น 1", "ชั้นหนึ่ง"],
+    names: ["1st zone", "zone 1", "best zone", "โซน 1"],
+    help: "every reading of the zone with the best score",
+    run: () => zoneStatus(bestScore, "Best score"),
+  },
+  {
+    names: ["zone a", "1st floor", "first floor", "โซน a", "ชั้น 1", "ชั้นหนึ่ง"],
     help: "every reading on the 1st floor",
-    run: () => zoneStatus("1st floor"),
+    run: () => zoneStatus(onFloor("1st floor")),
   },
   {
     names: ["report", "best", "รายงาน", "ดีที่สุด"],
